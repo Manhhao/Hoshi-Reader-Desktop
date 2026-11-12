@@ -60,7 +60,9 @@
   import { statsConfig } from "./statsConfig.svelte";
   import { syncConfig } from "./syncConfig.svelte";
   import { StatsTracker } from "./statsTracker.svelte";
-  import { readingSpeed } from "./statsModel.svelte";
+  import { formatNumber, readingSpeed } from "./statsModel.svelte";
+  import { setPresence } from "./discordPresence";
+  import { discordConfig } from "./discordConfig.svelte";
   import { calculatePopupLayout, type PopupPlacement } from "./popupLayout";
   import { cursorExitHider } from "./popupHover";
   import type {
@@ -1015,6 +1017,30 @@
     untrack(() => {
       if (active) stats.resume();
       else stats.pause(idle ? lastActivity : undefined);
+    });
+  });
+
+  $effect(() => {
+    const listening = discordConfig.showPlaybackProgress && !!sasayaki?.isPlaying;
+    const info: string[] = [];
+    if (stats.isTracking) {
+      if (discordConfig.showCharacters) info.push(`${formatNumber(stats.currentSession.charactersRead)}文字`);
+      if (discordConfig.showReadingSpeed) info.push(`${formatNumber(readingSpeed(stats.currentSession))}/時`);
+    }
+    const now = Date.now() / 1000;
+    const playback = listening && {
+      startedAt: Math.round(now - sasayaki!.currentTime / sasayaki!.rate),
+      endsAt: sasayaki!.duration
+        ? Math.round(now + (sasayaki!.duration - sasayaki!.currentTime) / sasayaki!.rate)
+        : undefined,
+    };
+    setPresence({
+      details: listening
+        ? discordConfig.showTitle ? title : "Audiobook"
+        : discordConfig.showTitle ? `Reading ${title}` : "Reading",
+      state: info.join(" · ") || undefined,
+      listening,
+      ...playback,
     });
   });
 

@@ -8,6 +8,7 @@ mod clipboard;
 mod crash;
 mod css;
 mod dict;
+mod discord;
 mod fonts;
 mod hachidori;
 mod highlights;
@@ -163,6 +164,7 @@ pub fn run() {
             media_controls::media_controls_playing,
             #[cfg(windows)]
             media_controls::media_controls_clear,
+            discord::discord_presence,
             backup::backup_folder,
             backup::restore_folder,
             dict::load_collapsed_dictionaries,

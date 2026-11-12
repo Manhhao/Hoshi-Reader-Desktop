@@ -46,6 +46,7 @@
   import { Menu } from "@tauri-apps/api/menu";
   import { shellConfig } from "./lib/shellConfig.svelte";
   import { configureSync, network } from "./lib/syncConfig.svelte";
+  import { setPresence } from "./lib/discordPresence";
 
   type OpenedBook = {
     id: string;
@@ -124,6 +125,10 @@
     const scheme = chromeOverride();
     getCurrentWindow().setTheme(scheme);
     invoke("set_menu_theme", { dark: scheme && scheme === "dark" });
+  });
+
+  $effect(() => {
+    if (!current) setPresence({ details: "Browsing library" });
   });
 
   $effect(() => {

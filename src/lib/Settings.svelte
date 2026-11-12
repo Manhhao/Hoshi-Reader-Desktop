@@ -7,6 +7,7 @@
     ["syncing", "Syncing"],
     ["input", "Input"],
     ["sasayaki", "Sasayaki"],
+    ["presence", "Discord"],
     ["backup", "Backup"],
     ["about", "About"],
   ] as const;
@@ -67,6 +68,7 @@
   } from "./hotkeyConfig.svelte";
   import { Sortable } from "./sortable.svelte";
   import { sasayakiConfig, saveSasayakiConfig } from "./sasayakiConfig.svelte";
+  import { discordConfig, saveDiscordConfig } from "./discordConfig.svelte";
   import { attachPrompt, configureSync, syncConfig, saveSyncConfig, syncProviders } from "./syncConfig.svelte";
   import Appearance from "./Appearance.svelte";
   import About from "./About.svelte";
@@ -1533,6 +1535,45 @@
 
         {#if sasayakiConfig.enableSasayaki}
           <SasayakiSettings />
+        {/if}
+      {:else if tab === "presence"}
+        <SettingsSection title="Rich Presence">
+          <SettingToggle
+            label="Enable"
+            bind:checked={discordConfig.richPresence}
+            onchange={saveDiscordConfig}
+          />
+        </SettingsSection>
+
+        {#if discordConfig.richPresence}
+          <SettingsSection title="Display">
+            <SettingToggle
+              label="Show Book Title"
+              bind:checked={discordConfig.showTitle}
+              onchange={saveDiscordConfig}
+            />
+          </SettingsSection>
+
+          <SettingsSection title="Statistics">
+            <SettingToggle
+              label="Show Characters Read"
+              bind:checked={discordConfig.showCharacters}
+              onchange={saveDiscordConfig}
+            />
+            <SettingToggle
+              label="Show Reading Speed"
+              bind:checked={discordConfig.showReadingSpeed}
+              onchange={saveDiscordConfig}
+            />
+          </SettingsSection>
+
+          <SettingsSection title="Sasayaki">
+            <SettingToggle
+              label="Show Playback Progress"
+              bind:checked={discordConfig.showPlaybackProgress}
+              onchange={saveDiscordConfig}
+            />
+          </SettingsSection>
         {/if}
       {:else if tab === "backup"}
         {#each ["Books", "Dictionaries"] as const as folder (folder)}
