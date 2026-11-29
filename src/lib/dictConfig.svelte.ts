@@ -21,10 +21,13 @@ export type DictConfig = {
   dictionaryUpdateInterval: DictionaryUpdateInterval;
   lastDictionaryUpdate: number | null;
   scanNonJapaneseText: boolean;
+  useHachidori: boolean;
+  hachidoriAddress: string;
   maxResults: number;
   scanLength: number;
   frequencySortOrder: FrequencySortOrder;
   frequencySortDictionary: string;
+  hachidoriFrequencySortDictionary: string;
   collapseMode: CollapseMode;
   expandFirstDictionary: boolean;
   collapsedDictionaries: string[];
@@ -44,10 +47,13 @@ const defaults: DictConfig = {
   dictionaryUpdateInterval: "Weekly",
   lastDictionaryUpdate: null,
   scanNonJapaneseText: true,
+  useHachidori: false,
+  hachidoriAddress: "127.0.0.1",
   maxResults: 16,
   scanLength: 16,
   frequencySortOrder: "Auto",
   frequencySortDictionary: "",
+  hachidoriFrequencySortDictionary: "",
   collapseMode: "Expand All",
   expandFirstDictionary: false,
   collapsedDictionaries: [],
@@ -66,6 +72,18 @@ const store = persisted<DictConfig>("dict.config", defaults);
 
 export const dictConfig = store.config;
 export const saveDictConfig = store.save;
+
+export function frequencySortDictionary() {
+  return dictConfig.useHachidori ? dictConfig.hachidoriFrequencySortDictionary : dictConfig.frequencySortDictionary;
+}
+
+export async function setHachidori() {
+  await invoke("set_hachidori", {
+    useHachidori: dictConfig.useHachidori,
+    hachidoriAddress: dictConfig.hachidoriAddress,
+  });
+  await loadCollapsedDictionaries();
+}
 
 export async function loadCollapsedDictionaries() {
   dictConfig.collapsedDictionaries = await invoke<string[]>("load_collapsed_dictionaries");
@@ -130,7 +148,7 @@ export async function updateDictionaries(lowRam = false): Promise<DictionaryUpda
 }
 
 export async function autoUpdateDictionaries() {
-  if (!dictConfig.autoUpdateDictionaries || dictionaryUpdate.running) return;
+  if (!dictConfig.autoUpdateDictionaries || dictConfig.useHachidori || dictionaryUpdate.running) return;
   const last = dictConfig.lastDictionaryUpdate;
   const elapsed = last === null ? Infinity : (Date.now() - last) / 1000;
   if (elapsed < updateIntervalSeconds[dictConfig.dictionaryUpdateInterval]) return;

@@ -3,7 +3,7 @@
   import { ClipboardPaste, Search } from "@lucide/svelte";
   import Popup from "./Popup.svelte";
   import PageHeader from "./PageHeader.svelte";
-  import { dictConfig, saveDictConfig } from "./dictConfig.svelte";
+  import { dictConfig, frequencySortDictionary, saveDictConfig } from "./dictConfig.svelte";
   import { hotkeyConfig, normalizeHotkey } from "./hotkeyConfig.svelte";
   import { readerConfig } from "./readerConfig.svelte";
   import { calculatePopupLayout, type PopupPlacement } from "./popupLayout";
@@ -49,7 +49,7 @@
       maxResults: dictConfig.maxResults,
       scanLength: dictConfig.scanLength,
       frequencySortOrder: dictConfig.frequencySortOrder,
-      frequencySortDictionary: dictConfig.frequencySortDictionary,
+      frequencySortDictionary: frequencySortDictionary(),
     });
   }
 

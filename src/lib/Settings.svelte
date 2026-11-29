@@ -46,9 +46,11 @@
     dictConfig,
     dictionaryUpdate,
     dictionaryUpdateIntervals,
+    frequencySortDictionary,
     loadCollapsedDictionaries,
     saveCollapsedDictionaries,
     saveDictConfig,
+    setHachidori,
     updateDictionaries,
     type CollapseMode,
   } from "./dictConfig.svelte";
@@ -318,10 +320,33 @@
   let cssFonts = $state<string[]>([]);
   let cssEditor = $state<HTMLTextAreaElement>();
   let downloadingStrokeOrderFont = $state(false);
-  const enabledFrequencyDictionaries = $derived(dictionaries.frequency.filter((dict) => dict.isEnabled));
+  let hachidoriDictionaries = $state<DictionaryLists | null>(null);
+  let connectingHachidori = $state(false);
+  const shownDictionaries = $derived(
+    dictConfig.useHachidori
+      ? (hachidoriDictionaries ?? { term: [], frequency: [], pitch: [], kanji: [] })
+      : dictionaries,
+  );
+  const termTitles = $derived(shownDictionaries.term.map((dict) => dict.title));
+  const frequencyTitles = $derived(
+    shownDictionaries.frequency.filter((dict) => dict.isEnabled).map((dict) => dict.title),
+  );
   const usesFrequencyDictionary = $derived(
     dictConfig.frequencySortOrder === "Ascending" || dictConfig.frequencySortOrder === "Descending",
   );
+
+  $effect(() => {
+    if (tab && dictConfig.useHachidori) refreshHachidori();
+  });
+
+  $effect(() => {
+    const unlisten = listen("hachidori://changed", () => {
+      if (dictConfig.useHachidori) refreshHachidori();
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  });
 
   $effect(() => {
     if (tab === "dictionaries") {
@@ -359,9 +384,30 @@
     editor.focus();
   }
 
+  async function refreshHachidori() {
+    connectingHachidori = true;
+    hachidoriDictionaries = await invoke("list_hachidori_dictionaries");
+    connectingHachidori = false;
+  }
+
+  function changeUseHachidori() {
+    saveDictConfig();
+    setHachidori();
+  }
+
+  async function connectHachidori() {
+    await setHachidori();
+    await refreshHachidori();
+  }
+
+  function setFrequencySortDictionary(title: string) {
+    if (dictConfig.useHachidori) dictConfig.hachidoriFrequencySortDictionary = title;
+    else dictConfig.frequencySortDictionary = title;
+  }
+
   function changeFrequencySortOrder() {
-    if (usesFrequencyDictionary && !enabledFrequencyDictionaries.some((dict) => dict.title === dictConfig.frequencySortDictionary)) {
-      dictConfig.frequencySortDictionary = enabledFrequencyDictionaries[0]?.title ?? "";
+    if (usesFrequencyDictionary && !frequencyTitles.includes(frequencySortDictionary())) {
+      setFrequencySortDictionary(frequencyTitles[0] ?? "");
     }
     saveDictConfig();
   }
@@ -441,11 +487,11 @@
   const availableHandlebars = $derived.by(() => {
     const showAll = anki?.showAllHandlebars ?? false;
     const options = handlebars.filter((h) => showAll || !h.advanced).map((h) => h.name);
-    for (const d of dictionaries.term) {
-      options.push(`{single-glossary-${d.title}}`);
+    for (const title of termTitles) {
+      options.push(`{single-glossary-${title}}`);
       if (showAll) {
-        options.push(`{single-glossary-${d.title}-brief}`);
-        options.push(`{single-glossary-${d.title}-no-dictionary}`);
+        options.push(`{single-glossary-${title}-brief}`);
+        options.push(`{single-glossary-${title}-no-dictionary}`);
       }
     }
     return options;
@@ -458,7 +504,7 @@
     kanji: "Kanji",
   };
 
-  const visible = $derived(dictionaries[selected]);
+  const visible = $derived(shownDictionaries[selected]);
 
   const updatableTitles = $derived.by(() => {
     const titles: string[] = [];
@@ -909,58 +955,61 @@
       {:else if tab === "about"}
         <About />
       {:else if tab === "dictionaries"}
-        {#if updatableTitles.length > 0}
-          <SettingsSection title="Updates">
-            <SettingToggle
-              label="Update Automatically"
-              bind:checked={dictConfig.autoUpdateDictionaries}
-              onchange={saveDictConfig}
-            />
-            {#if dictConfig.autoUpdateDictionaries}
-              <SettingRow label="Interval">
-                <select
-                  class="select select-sm w-36"
-                  bind:value={dictConfig.dictionaryUpdateInterval}
-                  onchange={saveDictConfig}
-                >
-                  {#each dictionaryUpdateIntervals as interval (interval)}
-                    <option>{interval}</option>
-                  {/each}
-                </select>
-              </SettingRow>
-            {/if}
-            <SettingRow label="Last Update">
-              <span class="text-sm text-base-content/60">{lastUpdate}</span>
-            </SettingRow>
-            <button
-              class="btn btn-sm"
-              onclick={() => updateDialog?.showModal()}
-              disabled={dictionaryUpdate.running}
-            >
-              {#if dictionaryUpdate.running}
-                <span class="loading loading-xs loading-spinner"></span>
-                {dictionaryUpdate.status}
-              {:else}
-                Update
-              {/if}
-            </button>
-          </SettingsSection>
-        {/if}
-
         <div class="card border border-base-300 bg-base-100">
           <div class="card-body gap-4">
             <div class="flex items-center justify-between">
               <h2 class="card-title text-base">Dictionaries</h2>
-              <button
-                class="btn btn-neutral btn-sm btn-square"
-                onclick={importZip}
-                disabled={importing}
-              >
-                <Plus class="size-4" />
-              </button>
+              {#if !dictConfig.useHachidori}
+                <button
+                  class="btn btn-neutral btn-sm btn-square"
+                  onclick={importZip}
+                  disabled={importing}
+                >
+                  <Plus class="size-4" />
+                </button>
+              {/if}
             </div>
 
-            {#if dictionaries.kanji.length > 0}
+            <div class="flex items-center justify-between gap-4">
+              <span class="text-sm">
+                Use
+                <button
+                  class="link"
+                  onclick={() => invoke("open_external", { url: "https://github.com/bee-san/hachidori-anki" })}
+                >Hachidori Relay</button>
+              </span>
+              <input
+                type="checkbox"
+                class="toggle toggle-primary toggle-sm"
+                bind:checked={dictConfig.useHachidori}
+                onchange={changeUseHachidori}
+              />
+            </div>
+            {#if dictConfig.useHachidori}
+              <div class="grid gap-1.5">
+                <div class="flex items-center justify-between gap-3">
+                  <label class="text-sm font-medium" for="hachidori-address">Address</label>
+                  <span class="text-xs text-base-content/60">
+                    {connectingHachidori ? "Connecting" : hachidoriDictionaries ? "Connected" : "Not connected"}
+                  </span>
+                </div>
+                <div class="join w-full">
+                  <input
+                    id="hachidori-address"
+                    type="text"
+                    class="input join-item w-full"
+                    placeholder="127.0.0.1"
+                    bind:value={dictConfig.hachidoriAddress}
+                    onchange={saveDictConfig}
+                  />
+                  <button class="btn join-item" onclick={connectHachidori} disabled={connectingHachidori}>
+                    Connect
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            {#if shownDictionaries.kanji.length > 0}
               <button
                 class="btn btn-outline btn-sm self-start"
                 disabled={downloadingStrokeOrderFont || hasStrokeOrderFont}
@@ -988,6 +1037,23 @@
 
             {#if visible.length === 0}
               <div class="h-10 rounded-box border border-base-300"></div>
+            {:else if dictConfig.useHachidori}
+              <ul class="list rounded-box border border-base-300 text-base-content/50">
+                {#each visible as dict (dict.fileName)}
+                  <li class="list-row items-center">
+                    <input
+                      type="checkbox"
+                      class="toggle toggle-primary toggle-sm"
+                      checked={dict.isEnabled}
+                      disabled
+                    />
+                    <div class="min-w-0">
+                      <p class="truncate text-sm font-medium">{dict.title}</p>
+                      <p class="truncate text-xs">{dict.revision}</p>
+                    </div>
+                  </li>
+                {/each}
+              </ul>
             {:else}
               <ul class="list rounded-box border border-base-300" use:dictSort.container>
                 {#each visible as dict, index (dict.fileName)}
@@ -1025,6 +1091,10 @@
               </ul>
             {/if}
 
+            {#if dictConfig.useHachidori && hachidoriDictionaries}
+              <p class="text-xs text-base-content/60">You can configure your dictionaries in Hachidori.</p>
+            {/if}
+
             {#if error}
               <div class="alert alert-error">
                 <CircleAlert class="size-4" />
@@ -1033,6 +1103,44 @@
             {/if}
           </div>
         </div>
+
+        {#if updatableTitles.length > 0 && !dictConfig.useHachidori}
+          <SettingsSection title="Updates">
+            <SettingToggle
+              label="Update Automatically"
+              bind:checked={dictConfig.autoUpdateDictionaries}
+              onchange={saveDictConfig}
+            />
+            {#if dictConfig.autoUpdateDictionaries}
+              <SettingRow label="Interval">
+                <select
+                  class="select select-sm w-36"
+                  bind:value={dictConfig.dictionaryUpdateInterval}
+                  onchange={saveDictConfig}
+                >
+                  {#each dictionaryUpdateIntervals as interval (interval)}
+                    <option>{interval}</option>
+                  {/each}
+                </select>
+              </SettingRow>
+            {/if}
+            <SettingRow label="Last Update">
+              <span class="text-sm text-base-content/60">{lastUpdate}</span>
+            </SettingRow>
+            <button
+              class="btn btn-sm"
+              onclick={() => updateDialog?.showModal()}
+              disabled={dictionaryUpdate.running}
+            >
+              {#if dictionaryUpdate.running}
+                <span class="loading loading-xs loading-spinner"></span>
+                {dictionaryUpdate.status}
+              {:else}
+                Update
+              {/if}
+            </button>
+          </SettingsSection>
+        {/if}
 
         <SettingsSection title="Lookup">
           <SettingToggle
@@ -1065,15 +1173,15 @@
               {/each}
             </select>
           </SettingRow>
-          {#if usesFrequencyDictionary && enabledFrequencyDictionaries.length > 0}
+          {#if usesFrequencyDictionary && frequencyTitles.length > 0}
             <SettingRow label="Frequency Dictionary">
               <select
                 class="select select-sm max-w-64"
-                bind:value={dictConfig.frequencySortDictionary}
+                bind:value={frequencySortDictionary, setFrequencySortDictionary}
                 onchange={saveDictConfig}
               >
-                {#each enabledFrequencyDictionaries as dict (dict.title)}
-                  <option value={dict.title}>{dict.title}</option>
+                {#each frequencyTitles as title (title)}
+                  <option value={title}>{title}</option>
                 {/each}
               </select>
             </SettingRow>
@@ -1170,8 +1278,8 @@
             <div class="rounded-field border border-base-300">
               <div class="flex gap-1 border-b border-base-300 p-1">
                 {@render cssMenu(ALargeSmall, "Font", cssFonts, (font) => `font-family: "${font}" !important;`)}
-                {#if dictionaries.term.length > 0}
-                  {@render cssMenu(BookA, "Selector", dictionaries.term.map((dict) => dict.title), (title) => `[data-dictionary="${title}"] {\n    \n}\n`)}
+                {#if termTitles.length > 0}
+                  {@render cssMenu(BookA, "Selector", termTitles, (title) => `[data-dictionary="${title}"] {\n    \n}\n`)}
                 {/if}
               </div>
               <textarea
@@ -1951,18 +2059,18 @@
     <div class="modal-box">
       <h3 class="mb-4 text-base font-semibold">Collapse Dictionaries</h3>
       <ul class="list rounded-box border border-base-300">
-        {#each dictionaries.term as dict (dict.fileName)}
+        {#each termTitles as title (title)}
           <li>
             <button
               class="list-row w-full items-center text-left"
-              onclick={() => toggleCollapsedDictionary(dict.title)}
+              onclick={() => toggleCollapsedDictionary(title)}
             >
-              {#if dictConfig.collapsedDictionaries.includes(dict.title)}
+              {#if dictConfig.collapsedDictionaries.includes(title)}
                 <ChevronRight class="size-4 text-base-content/60" />
               {:else}
                 <ChevronDown class="size-4" />
               {/if}
-              <span class="truncate text-sm">{dict.title}</span>
+              <span class="truncate text-sm">{title}</span>
             </button>
           </li>
         {/each}

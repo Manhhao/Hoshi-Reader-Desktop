@@ -30,7 +30,7 @@
   } from "./lib/types";
   import {
     autoUpdateDictionaries,
-    loadCollapsedDictionaries,
+    setHachidori,
   } from "./lib/dictConfig.svelte";
   import {
     authors,
@@ -291,7 +291,7 @@
   loadSeries();
   Promise.all([refresh(), loadShelves()]).then(() => migrateShelfOrders(books));
   configureSync().then(() => invoke("gdrive_sync_start"));
-  loadCollapsedDictionaries();
+  setHachidori();
   autoUpdateDictionaries();
 </script>
 

@@ -55,7 +55,7 @@
   import { sasayakiConfig } from "./sasayakiConfig.svelte";
   import { SasayakiPlayer } from "./sasayakiPlayer.svelte";
   import MatchDialog from "./MatchDialog.svelte";
-  import { dictConfig } from "./dictConfig.svelte";
+  import { dictConfig, frequencySortDictionary } from "./dictConfig.svelte";
   import { hotkeyConfig, normalizeHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
   import { statsConfig } from "./statsConfig.svelte";
   import { syncConfig } from "./syncConfig.svelte";
@@ -678,7 +678,7 @@
       maxResults: dictConfig.maxResults,
       scanLength: dictConfig.scanLength,
       frequencySortOrder: dictConfig.frequencySortOrder,
-      frequencySortDictionary: dictConfig.frequencySortDictionary,
+      frequencySortDictionary: frequencySortDictionary(),
     });
   }
 

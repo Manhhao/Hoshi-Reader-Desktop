@@ -4,16 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use base64::Engine as _;
 use hoshidicts::{Deinflector, LookupFrequencyOrder, LookupOptions, OwnedLookup, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::http::{Request, Response, header::CONTENT_TYPE};
-use tauri::{AppHandle, Emitter, Manager, State, UriSchemeContext, Wry};
+use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::hachidori::Hachidori;
 use crate::library::{read_json, write_json};
 
 const DICTIONARIES_DIR: &str = "Dictionaries";
 const COLLAPSED_FILE: &str = "collapsed.json";
+const HACHIDORI_COLLAPSED_FILE: &str = "collapsed-hachidori.json";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -103,6 +106,9 @@ pub(crate) fn dictionaries_dir(app: &AppHandle) -> PathBuf {
 pub(crate) fn initialize(app: &AppHandle) {
     let root = dictionaries_dir(app);
     fs::create_dir_all(&root).ok();
+}
+
+pub(crate) fn load_engine(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<LookupState>().with_engine(&app, |_| ());
@@ -163,13 +169,26 @@ fn save_config(app: &AppHandle, config: &DictConfig) -> Result<(), String> {
     write_json(&root.join("config.json"), config)
 }
 
-#[tauri::command]
-pub fn load_collapsed_dictionaries(app: AppHandle) -> Vec<String> {
-    read_json::<Vec<String>>(&dictionaries_dir(&app).join(COLLAPSED_FILE)).unwrap_or_default()
+fn collapsed_file(hachidori: &Hachidori) -> &'static str {
+    if hachidori.use_hachidori() {
+        HACHIDORI_COLLAPSED_FILE
+    } else {
+        COLLAPSED_FILE
+    }
 }
 
 #[tauri::command]
-pub fn save_collapsed_dictionaries(app: AppHandle, titles: Vec<String>) {
+pub fn load_collapsed_dictionaries(app: AppHandle, hachidori: State<Hachidori>) -> Vec<String> {
+    read_json::<Vec<String>>(&dictionaries_dir(&app).join(collapsed_file(&hachidori)))
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn save_collapsed_dictionaries(
+    app: AppHandle,
+    hachidori: State<Hachidori>,
+    titles: Vec<String>,
+) {
     let mut collapsed = Vec::new();
     for title in titles {
         if !collapsed.contains(&title) {
@@ -180,7 +199,7 @@ pub fn save_collapsed_dictionaries(app: AppHandle, titles: Vec<String>) {
     if fs::create_dir_all(&root).is_err() {
         return;
     }
-    let path = root.join(COLLAPSED_FILE);
+    let path = root.join(collapsed_file(&hachidori));
     write_json(&path, &collapsed).ok();
 }
 
@@ -327,30 +346,31 @@ pub(crate) fn invalidate(state: &State<LookupState>) {
     *state.0.lock().unwrap() = None;
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Trace {
     name: String,
     description: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Glossary {
     dictionary: String,
+    #[serde(rename(deserialize = "glossary"))]
     content: String,
     definition_tags: String,
     term_tags: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Freq {
     value: i32,
     display_value: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FreqGroup {
     dictionary: String,
@@ -399,6 +419,42 @@ pub struct LookupResponse {
     styles: HashMap<String, String>,
 }
 
+fn pitch_group<'a>(
+    dictionary: &str,
+    pitches: impl IntoIterator<Item = (&'a str, i32, &'a [i32], &'a [i32])>,
+    transcriptions: impl IntoIterator<Item = &'a str>,
+) -> PitchGroup {
+    let mut accents: Vec<PitchAccent> = Vec::new();
+    for (pattern, position, nasal, devoice) in pitches {
+        let position = if pattern.is_empty() {
+            PitchPosition::Downstep(position)
+        } else {
+            PitchPosition::Pattern(pattern.to_string())
+        };
+        if accents.iter().any(|accent| accent.position == position) {
+            continue;
+        }
+        accents.push(PitchAccent {
+            position,
+            nasal: nasal.to_vec(),
+            devoice: devoice.to_vec(),
+        });
+    }
+
+    let mut unique: Vec<String> = Vec::new();
+    for transcription in transcriptions {
+        if !unique.iter().any(|t| t == transcription) {
+            unique.push(transcription.to_string());
+        }
+    }
+
+    PitchGroup {
+        dictionary: dictionary.to_string(),
+        pitches: accents,
+        transcriptions: unique,
+    }
+}
+
 fn build_term(
     term: &hoshidicts::Term,
 ) -> (Vec<Glossary>, Vec<FreqGroup>, Vec<PitchGroup>, Vec<String>) {
@@ -433,34 +489,18 @@ fn build_term(
         .pitches()
         .iter()
         .map(|group| {
-            let mut accents: Vec<PitchAccent> = Vec::new();
-            for pitch in group.pitches() {
-                let pattern = pitch.pattern();
-                let position = if pattern.is_empty() {
-                    PitchPosition::Downstep(pitch.position())
-                } else {
-                    PitchPosition::Pattern(pattern.to_string())
-                };
-                if accents.iter().any(|accent| accent.position == position) {
-                    continue;
-                }
-                accents.push(PitchAccent {
-                    position,
-                    nasal: pitch.nasal().to_vec(),
-                    devoice: pitch.devoice().to_vec(),
-                });
-            }
-            let mut transcriptions: Vec<String> = Vec::new();
-            for transcription in group.transcriptions() {
-                if !transcriptions.iter().any(|t| t == transcription) {
-                    transcriptions.push(transcription.to_string());
-                }
-            }
-            PitchGroup {
-                dictionary: group.dict_name().to_string(),
-                pitches: accents,
-                transcriptions,
-            }
+            pitch_group(
+                group.dict_name(),
+                group.pitches().iter().map(|pitch| {
+                    (
+                        pitch.pattern(),
+                        pitch.position(),
+                        pitch.nasal(),
+                        pitch.devoice(),
+                    )
+                }),
+                group.transcriptions(),
+            )
         })
         .collect();
 
@@ -470,6 +510,108 @@ fn build_term(
         .map(str::to_string)
         .collect();
     (glossaries, frequencies, pitches, rules)
+}
+
+#[derive(Deserialize)]
+struct HachidoriPitch {
+    position: i32,
+    pattern: String,
+    nasal: Vec<i32>,
+    devoice: Vec<i32>,
+}
+
+#[derive(Deserialize)]
+struct HachidoriPitchGroup {
+    dictionary: String,
+    pitches: Vec<HachidoriPitch>,
+    transcriptions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct HachidoriTerm {
+    expression: String,
+    reading: String,
+    rules: String,
+    glossaries: Vec<Glossary>,
+    frequencies: Vec<FreqGroup>,
+    pitches: Vec<HachidoriPitchGroup>,
+}
+
+#[derive(Deserialize)]
+struct HachidoriResult {
+    matched: String,
+    trace: Vec<Trace>,
+    term: HachidoriTerm,
+}
+
+impl From<HachidoriResult> for Entry {
+    fn from(result: HachidoriResult) -> Self {
+        let term = result.term;
+        let pitches = term
+            .pitches
+            .iter()
+            .map(|group| {
+                pitch_group(
+                    &group.dictionary,
+                    group.pitches.iter().map(|pitch| {
+                        (
+                            pitch.pattern.as_str(),
+                            pitch.position,
+                            pitch.nasal.as_slice(),
+                            pitch.devoice.as_slice(),
+                        )
+                    }),
+                    group.transcriptions.iter().map(String::as_str),
+                )
+            })
+            .collect();
+        let mut deinflection_trace = result.trace;
+        deinflection_trace.reverse();
+
+        Entry {
+            expression: term.expression,
+            reading: term.reading,
+            matched: result.matched,
+            deinflection_trace,
+            glossaries: term.glossaries,
+            frequencies: term.frequencies,
+            pitches,
+            rules: term.rules.split_whitespace().map(str::to_string).collect(),
+        }
+    }
+}
+
+fn lookup_hachidori(
+    hachidori: &Hachidori,
+    text: &str,
+    max_results: i32,
+    scan_length: usize,
+    frequency_sort_order: FrequencySortOrder,
+    frequency_sort_dictionary: &str,
+) -> LookupResponse {
+    let (frequency_order, frequency_dictionary) = match frequency_sort_order {
+        FrequencySortOrder::Auto => ("auto", ""),
+        FrequencySortOrder::Ascending => ("ascending", frequency_sort_dictionary),
+        FrequencySortOrder::Descending => ("descending", frequency_sort_dictionary),
+        FrequencySortOrder::Disabled => ("disabled", ""),
+    };
+    let request = json!({
+        "target": "hoshidicts-offscreen",
+        "type": "hd_lookup",
+        "text": text,
+        "maxResults": max_results,
+        "scanLength": scan_length,
+        "options": {
+            "frequencyOrder": frequency_order,
+            "frequencyDictionary": frequency_dictionary,
+        },
+    });
+    let results: Vec<HachidoriResult> = hachidori.fetch(request, "results").unwrap_or_default();
+
+    LookupResponse {
+        entries: results.into_iter().map(Entry::from).collect(),
+        styles: hachidori.styles(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -490,6 +632,18 @@ pub fn lookup(
     frequency_sort_order: FrequencySortOrder,
     frequency_sort_dictionary: String,
 ) -> LookupResponse {
+    let hachidori: State<Hachidori> = app.state();
+    if hachidori.use_hachidori() {
+        return lookup_hachidori(
+            &hachidori,
+            &text,
+            max_results,
+            scan_length,
+            frequency_sort_order,
+            &frequency_sort_dictionary,
+        );
+    }
+
     state.with_engine(&app, |engine| {
         let styles = engine.styles.clone();
         let mut entries = Vec::new();
@@ -542,16 +696,18 @@ pub fn lookup(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KanjiEntry {
+    #[serde(rename(deserialize = "dictionary"))]
     dict_name: String,
     onyomi: String,
     kunyomi: String,
+    #[serde(rename(deserialize = "definitions"))]
     meanings: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KanjiResponse {
     character: String,
@@ -562,8 +718,18 @@ pub struct KanjiResponse {
 pub fn lookup_kanji(
     app: AppHandle,
     state: State<LookupState>,
+    hachidori: State<Hachidori>,
     character: String,
 ) -> Option<KanjiResponse> {
+    if hachidori.use_hachidori() {
+        let request =
+            json!({ "target": "hoshidicts-offscreen", "type": "hd_kanji", "character": character });
+        return hachidori
+            .fetch::<Option<KanjiResponse>>(request, "kanji")
+            .flatten()
+            .filter(|kanji| !kanji.entries.is_empty());
+    }
+
     state.with_engine(&app, |engine| {
         let results = engine.lookup.query().run_kanji(&character).ok()?;
         let entries: Vec<KanjiEntry> = results
@@ -596,7 +762,26 @@ pub(crate) fn term_dict_categories(app: &AppHandle) -> Vec<(String, DictionaryCa
         .collect()
 }
 
+fn hachidori_media(hachidori: &Hachidori, dictionary: &str, path: &str) -> Option<Vec<u8>> {
+    let generation = hachidori.generation()?;
+    let request = json!({
+        "target": "hoshidicts-offscreen",
+        "type": "hd_media",
+        "dictionary": dictionary,
+        "path": path,
+        "generation": generation,
+    });
+    let data_url: String = hachidori.fetch(request, "dataUrl")?;
+    let (_, data) = data_url.split_once(',')?;
+    base64::engine::general_purpose::STANDARD.decode(data).ok()
+}
+
 pub(crate) fn media_file(app: &AppHandle, dictionary: &str, path: &str) -> Vec<u8> {
+    let hachidori: State<Hachidori> = app.state();
+    if hachidori.use_hachidori() {
+        return hachidori_media(&hachidori, dictionary, path).unwrap_or_default();
+    }
+
     let state: State<LookupState> = app.state();
     state.with_engine(app, |engine| {
         engine
@@ -625,10 +810,7 @@ fn media_mime(path: &str) -> &'static str {
     }
 }
 
-pub fn image_protocol(
-    ctx: UriSchemeContext<'_, Wry>,
-    request: Request<Vec<u8>>,
-) -> Response<Vec<u8>> {
+pub fn image_protocol(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let query = request.uri().query().unwrap_or("");
     let param = |key: &str| {
         query
@@ -639,7 +821,7 @@ pub fn image_protocol(
             .unwrap_or_default()
     };
     let path = param("path");
-    let bytes = media_file(ctx.app_handle(), &param("dictionary"), &path);
+    let bytes = media_file(app, &param("dictionary"), &path);
     if bytes.is_empty() {
         return Response::builder().status(404).body(Vec::new()).unwrap();
     }
@@ -1082,6 +1264,54 @@ pub fn list_dictionaries(app: AppHandle) -> DictionaryLists {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HachidoriDictionary {
+    id: String,
+    title: String,
+    revision: String,
+    enabled: bool,
+    term_count: u64,
+    frequency_count: u64,
+    pitch_count: u64,
+    kanji_count: u64,
+}
+
+#[derive(Deserialize)]
+struct HachidoriState {
+    dictionaries: Vec<HachidoriDictionary>,
+}
+
+#[tauri::command(async)]
+pub fn list_hachidori_dictionaries(hachidori: State<Hachidori>) -> Option<DictionaryLists> {
+    let request = json!({ "target": "hoshidicts-worker", "type": "hd_state_read" });
+    let state: HachidoriState = hachidori.fetch(request, "state")?;
+
+    let list = |count: fn(&HachidoriDictionary) -> u64| {
+        state
+            .dictionaries
+            .iter()
+            .filter(|dictionary| count(dictionary) > 0)
+            .enumerate()
+            .map(|(order, dictionary)| DictionaryInfo {
+                title: dictionary.title.clone(),
+                revision: dictionary.revision.clone(),
+                file_name: dictionary.id.clone(),
+                is_enabled: dictionary.enabled,
+                order: order as i64,
+                category: DictionaryCategory::None,
+                is_updatable: false,
+            })
+            .collect()
+    };
+    Some(DictionaryLists {
+        term: list(|dictionary| dictionary.term_count),
+        frequency: list(|dictionary| dictionary.frequency_count),
+        pitch: list(|dictionary| dictionary.pitch_count),
+        kanji: list(|dictionary| dictionary.kanji_count),
+    })
+}
+
 #[tauri::command]
 pub fn reorder_dictionaries(
     app: AppHandle,
@@ -1142,13 +1372,12 @@ pub fn delete_dictionary(
 ) {
     let _engine = state.lock_for_update();
     let mut config = load_config(&app);
-    if matches!(kind, DictionaryType::Term) {
-        if let Some(entry) = entries_for(&config, kind)
+    if matches!(kind, DictionaryType::Term)
+        && let Some(entry) = entries_for(&config, kind)
             .iter()
             .find(|entry| entry.file_name == file_name)
-        {
-            remove_collapsed_dictionary(&app, &title_for_entry(&app, kind, entry));
-        }
+    {
+        remove_collapsed_dictionary(&app, &title_for_entry(&app, kind, entry));
     }
     entries_for_mut(&mut config, kind).retain(|entry| entry.file_name != file_name);
     update_orders(&mut config);

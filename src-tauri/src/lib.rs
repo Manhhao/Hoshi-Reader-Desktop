@@ -9,6 +9,7 @@ mod crash;
 mod css;
 mod dict;
 mod fonts;
+mod hachidori;
 mod highlights;
 mod ime;
 mod library;
@@ -71,7 +72,12 @@ pub fn run() {
                 responder.respond(sasayaki::audiobook_protocol(&app, request));
             });
         })
-        .register_uri_scheme_protocol("image", dict::image_protocol)
+        .register_asynchronous_uri_scheme_protocol("image", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(dict::image_protocol(&app, request));
+            });
+        })
         .register_asynchronous_uri_scheme_protocol("audio", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let uri = request.uri().to_string();
@@ -163,6 +169,8 @@ pub fn run() {
             dict::save_collapsed_dictionaries,
             dict::lookup,
             dict::lookup_kanji,
+            dict::list_hachidori_dictionaries,
+            hachidori::set_hachidori,
             dict::import_dictionaries,
             dict::update_dictionaries,
             dict::list_dictionaries,
@@ -204,6 +212,8 @@ pub fn run() {
             updater::install_update
         ])
         .setup(|app| {
+            use tauri::Manager;
+            app.manage(hachidori::Hachidori::new(app.handle().clone()));
             #[cfg(windows)]
             media_controls::set_app_id(&app.config().identifier).ok();
             let builder = tauri::WebviewWindowBuilder::from_config(
