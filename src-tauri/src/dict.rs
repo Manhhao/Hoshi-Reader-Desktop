@@ -835,6 +835,15 @@ fn rename_collapsed_dictionary(app: &AppHandle, old: &str, new: &str) {
     write_json(&path, &titles).ok();
 }
 
+fn remove_collapsed_dictionary(app: &AppHandle, title: &str) {
+    let path = dictionaries_dir(app).join(COLLAPSED_FILE);
+    let Some(mut titles) = read_json::<Vec<String>>(&path) else {
+        return;
+    };
+    titles.retain(|collapsed| collapsed != title);
+    write_json(&path, &titles).ok();
+}
+
 fn install_updated_dictionary(
     app: &AppHandle,
     imported: &Path,
@@ -1133,6 +1142,14 @@ pub fn delete_dictionary(
 ) {
     let _engine = state.lock_for_update();
     let mut config = load_config(&app);
+    if matches!(kind, DictionaryType::Term) {
+        if let Some(entry) = entries_for(&config, kind)
+            .iter()
+            .find(|entry| entry.file_name == file_name)
+        {
+            remove_collapsed_dictionary(&app, &title_for_entry(&app, kind, entry));
+        }
+    }
     entries_for_mut(&mut config, kind).retain(|entry| entry.file_name != file_name);
     update_orders(&mut config);
     save_config(&app, &config).unwrap();

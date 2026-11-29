@@ -816,6 +816,7 @@
   async function deleteDictionary(dict: DictionaryInfo) {
     if (!(await ask(`Delete "${dict.title}"?`, { kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }))) return;
     await invoke("delete_dictionary", { kind: selected, fileName: dict.fileName });
+    await loadCollapsedDictionaries();
     await refresh();
   }
 
