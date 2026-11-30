@@ -616,13 +616,18 @@ pub fn cue_sentence_audio(
     cue_id: &str,
     sentence: &str,
     format: SasayakiAudioFormat,
+    cue_only: bool,
 ) -> Option<Vec<u8>> {
     let data = load_match(app, id)?;
     let cue = data.matches.iter().find(|item| item.id == cue_id)?;
     let playback = load_playback(app, id)?;
     let path = audio_path(app, id)?;
 
-    let range = expand_cue(&data, cue, sentence);
+    let range = if cue_only {
+        (cue.start_time, cue.end_time)
+    } else {
+        expand_cue(&data, cue, sentence)
+    };
     let start = (range.0 + playback.delay).max(0.0);
     let end = (range.1 + playback.delay).max(start);
     encode_clip(&path, start, end, format)

@@ -343,6 +343,28 @@ fn cloze_parts(sentence: &str, matched: &str, offset: Option<i64>) -> (String, S
     }
 }
 
+fn sasayaki_cue_text(app: &AppHandle, context: &MiningContext) -> Option<String> {
+    let book_id = context.book_id.as_deref()?;
+    let cue_id = context.sasayaki_cue.as_deref()?;
+    let cue = sasayaki::load_match(app, book_id)?
+        .matches
+        .into_iter()
+        .find(|item| item.id.as_str() == cue_id)?;
+    let text = library::strip(&cue.text).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn cue_cloze_parts(
+    context: &MiningContext,
+    cue_text: Option<&str>,
+    matched: &str,
+) -> (String, String, String) {
+    match cue_text {
+        Some(sentence) => cloze_parts(sentence, matched, None),
+        None => cloze_parts(&context.sentence, matched, context.cloze_offset),
+    }
+}
+
 fn utf16_to_byte(s: &str, utf16_offset: usize) -> Option<usize> {
     let mut units = 0;
     for (byte_idx, ch) in s.char_indices() {
@@ -382,6 +404,7 @@ fn handlebar_to_value(
     config: &AnkiConfig,
     handlebar: &str,
     context: &MiningContext,
+    sasayaki_cue: Option<&str>,
     content: &HashMap<String, String>,
     single_glossaries: &HashMap<String, String>,
 ) -> String {
@@ -415,7 +438,15 @@ fn handlebar_to_value(
         {
             String::new()
         } else {
-            handlebar_to_value(app, config, fallback, context, content, single_glossaries)
+            handlebar_to_value(
+                app,
+                config,
+                fallback,
+                context,
+                sasayaki_cue,
+                content,
+                single_glossaries,
+            )
         }
     };
 
@@ -491,6 +522,13 @@ fn handlebar_to_value(
         "{cloze-prefix}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).0,
         "{cloze-body}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).1,
         "{cloze-suffix}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).2,
+        "{sasayaki-cue}" => {
+            let (p, b, s) = cue_cloze_parts(context, sasayaki_cue, &get("matched"));
+            format!("{p}<b>{b}</b>{s}")
+        }
+        "{sasayaki-cue-prefix}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).0,
+        "{sasayaki-cue-body}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).1,
+        "{sasayaki-cue-suffix}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).2,
         "{popup-selection-text}" => {
             let selection = get("popupSelectionText");
             if selection.is_empty() {
@@ -862,12 +900,14 @@ pub async fn anki_mine(
     ) else {
         return false;
     };
+    let sasayaki_cue = sasayaki_cue_text(&app, &context);
 
     let single_glossaries = parse_single_glossaries(&content);
 
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut audio_fields: Vec<String> = Vec::new();
     let mut sasayaki_audio_fields: Vec<String> = Vec::new();
+    let mut sasayaki_cue_audio_fields: Vec<String> = Vec::new();
     let mut picture_fields: Vec<String> = Vec::new();
     for (field, mapping) in &format.field_mappings {
         if mapping == "{audio}" {
@@ -877,6 +917,11 @@ pub async fn anki_mine(
         }
         if mapping == "{sasayaki-audio}" {
             sasayaki_audio_fields.push(field.clone());
+            fields.insert(field.clone(), String::new());
+            continue;
+        }
+        if mapping == "{sasayaki-cue-audio}" {
+            sasayaki_cue_audio_fields.push(field.clone());
             fields.insert(field.clone(), String::new());
             continue;
         }
@@ -892,6 +937,7 @@ pub async fn anki_mine(
                     &config,
                     &caps[0],
                     &context,
+                    sasayaki_cue.as_deref(),
                     &content,
                     &single_glossaries,
                 )
@@ -933,30 +979,43 @@ pub async fn anki_mine(
         }
     }
 
-    if !sasayaki_audio_fields.is_empty()
-        && let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue)
-    {
+    for (audio_fields, cue_only) in [
+        (sasayaki_audio_fields, false),
+        (sasayaki_cue_audio_fields, true),
+    ] {
+        if audio_fields.is_empty() {
+            continue;
+        }
+        let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue) else {
+            continue;
+        };
         let app_clone = app.clone();
         let book_id = book_id.clone();
         let cue_id = cue_id.clone();
         let sentence = context.sentence.clone();
-        let format = context.sasayaki_audio_format;
+        let audio_format = context.sasayaki_audio_format;
+        let use_cue_only = cue_only && sasayaki_cue.is_some();
         let bytes = tauri::async_runtime::spawn_blocking(move || {
-            sasayaki::cue_sentence_audio(&app_clone, &book_id, &cue_id, &sentence, format)
+            sasayaki::cue_sentence_audio(
+                &app_clone,
+                &book_id,
+                &cue_id,
+                &sentence,
+                audio_format,
+                use_cue_only,
+            )
         })
         .await
         .ok()
         .flatten();
         if let Some(bytes) = bytes {
             let data = base64(&bytes);
-            let extension = match format {
+            let extension = match audio_format {
                 SasayakiAudioFormat::Mp3 => "mp3",
                 SasayakiAudioFormat::Opus => "ogg",
             };
             let filename = format!("hoshi_sasayaki_{}.{extension}", sha1_hex(&bytes));
-            audio_media.push(
-                json!({ "data": data, "filename": filename, "fields": sasayaki_audio_fields }),
-            );
+            audio_media.push(json!({ "data": data, "filename": filename, "fields": audio_fields }));
         }
     }
 
@@ -1054,6 +1113,7 @@ pub async fn anki_mine(
                 &config,
                 &caps[0],
                 &context,
+                sasayaki_cue.as_deref(),
                 &content,
                 &single_glossaries,
             )

@@ -473,6 +473,11 @@
     { name: "{pitch-accent-graphs-first}", advanced: true },
     { name: "{document-title}" },
     { name: "{book-cover}" },
+    { name: "{sasayaki-cue}" },
+    { name: "{sasayaki-cue-audio}" },
+    { name: "{sasayaki-cue-prefix}", advanced: true },
+    { name: "{sasayaki-cue-body}", advanced: true },
+    { name: "{sasayaki-cue-suffix}", advanced: true },
     { name: "{sasayaki-audio}" },
   ];
 
