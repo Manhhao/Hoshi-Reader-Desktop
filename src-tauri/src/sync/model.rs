@@ -256,7 +256,7 @@ impl SyncBook {
         self.shelves = HashMap::new();
     }
 
-    pub fn needs_upload(&self, remote: Option<&SyncBook>) -> bool {
+    pub fn has_changes(&self, remote: Option<&SyncBook>) -> bool {
         let Some(remote) = remote else {
             return true;
         };

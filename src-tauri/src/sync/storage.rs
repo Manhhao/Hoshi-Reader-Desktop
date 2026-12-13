@@ -38,6 +38,42 @@ pub struct SyncRecord {
 }
 
 impl SyncRecord {
+    pub fn needs_upload(&self, kind: SyncFileType) -> bool {
+        self.attached
+            && (!self.deleted || kind == SyncFileType::Cover)
+            && self.sources.get(&kind).is_some_and(|&source| {
+                self.files
+                    .get(&kind)
+                    .is_none_or(|file| file.modified < source)
+            })
+    }
+
+    pub fn needs_download(&self, kind: SyncFileType) -> bool {
+        (!self.deleted || kind == SyncFileType::Cover)
+            && self.files.get(&kind).is_some_and(|file| {
+                self.sources
+                    .get(&kind)
+                    .is_none_or(|&source| source < file.modified)
+            })
+    }
+
+    pub fn can_apply_download(&self, original: &Self, kind: SyncFileType) -> bool {
+        self.generation == original.generation
+            && self.deleted == original.deleted
+            && self.files.get(&kind) == original.files.get(&kind)
+            && self.needs_download(kind)
+    }
+
+    pub fn can_publish(&self, kind: SyncFileType, source: i64, generation: i64) -> bool {
+        self.generation == generation
+            && self.sources.get(&kind) == Some(&source)
+            && (!self.deleted || kind == SyncFileType::Cover)
+            && self
+                .files
+                .get(&kind)
+                .is_none_or(|file| file.modified <= source)
+    }
+
     pub fn new(generation: i64, deleted: bool) -> Self {
         SyncRecord {
             generation,
@@ -60,7 +96,7 @@ pub struct SyncState {
 
 #[derive(Default)]
 pub struct SyncStorage {
-    pub state: SyncState,
+    state: SyncState,
 }
 
 static SHARED: LazyLock<Mutex<SyncStorage>> = LazyLock::new(Mutex::default);
@@ -122,6 +158,226 @@ pub fn post_books_changed() {
 }
 
 impl SyncStorage {
+    pub fn state(&self) -> &SyncState {
+        &self.state
+    }
+
+    pub fn clear_pending(&mut self, key: &str) -> SyncResult<()> {
+        self.state.books.get_mut(key).unwrap().pending = false;
+        self.save()
+    }
+
+    pub fn stop_syncing(&mut self, key: &str) -> SyncResult<()> {
+        if let Some(record) = self.state.books.get_mut(key) {
+            record.pending = false;
+            record.cleanup.clear();
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn finish_cleanup(&mut self, key: &str, generation: i64) -> SyncResult<()> {
+        self.state
+            .books
+            .get_mut(key)
+            .unwrap()
+            .cleanup
+            .remove(&generation);
+        self.save()
+    }
+
+    pub fn set_shelves_pending(&mut self, pending: bool) -> SyncResult<()> {
+        self.state.shelves_pending = pending;
+        self.save()
+    }
+
+    pub fn publish_file(
+        &mut self,
+        key: &str,
+        file_type: SyncFileType,
+        name: Option<String>,
+        modified: i64,
+        generation: i64,
+    ) -> SyncResult<bool> {
+        let Some(record) = self.state.books.get_mut(key) else {
+            return Ok(false);
+        };
+        if !record.can_publish(file_type, modified, generation) {
+            return Ok(false);
+        }
+        if file_type == SyncFileType::Sasayaki
+            && name.is_some()
+            && record
+                .files
+                .get(&file_type)
+                .is_some_and(|file| file.value.is_some() && file.value != name)
+        {
+            record.cleanup.insert(generation);
+        }
+        record.files.insert(
+            file_type,
+            Timestamped {
+                modified,
+                value: name,
+            },
+        );
+        record.pending = true;
+        self.save_changes(false)?;
+        Ok(true)
+    }
+
+    pub fn clear_library(&mut self) -> SyncResult<()> {
+        for book in library::load_all_books(app()) {
+            let key: String = book.folder.nfc().collect();
+            app()
+                .emit("sync://book-replaced", json!({ "key": key }))
+                .ok();
+        }
+        let books = library::books_dir(app());
+        wait_for_writes();
+        std::fs::remove_dir_all(&books)?;
+        std::fs::create_dir_all(&books)?;
+        self.reload();
+        post_books_changed();
+        Ok(())
+    }
+
+    pub fn remove_placeholders(&mut self) -> SyncResult<()> {
+        for book in library::load_all_books(app()) {
+            if book.epub.is_some() || self.is_epub_removed(&book.folder) {
+                continue;
+            }
+            let root = SyncStorage::book_directory(&book.folder, false);
+            if statistics::load(&root)
+                .values()
+                .any(|change| change.value.is_some())
+            {
+                statistics::archive(app(), &book)?;
+            } else {
+                let key: String = book.folder.nfc().collect();
+                self.state.books.remove(&key);
+            }
+            library::delete(&root)?;
+        }
+
+        post_books_changed();
+        Ok(())
+    }
+
+    pub fn apply_downloaded_file(
+        &mut self,
+        key: &str,
+        file_type: SyncFileType,
+        path: Option<&str>,
+        reference: &Timestamped<Option<String>>,
+    ) -> SyncResult<()> {
+        let Some(current) = self.state.books.get(key) else {
+            return Ok(());
+        };
+        let root = SyncStorage::book_directory(key, current.deleted);
+
+        if let Some(existing) = library::load_metadata_at(&root)
+            && file_type != SyncFileType::Sasayaki
+        {
+            let app_directory = library::app_dir(app());
+            let old_path = if file_type == SyncFileType::Epub {
+                existing.epub.as_ref().map(|epub| root.join(epub))
+            } else {
+                existing.cover.as_ref().map(|cover| {
+                    if cover.starts_with('/') {
+                        std::path::PathBuf::from(cover)
+                    } else {
+                        app_directory.join(cover)
+                    }
+                })
+            };
+            let new_path = path.map(|path| app_directory.join(path));
+            if let Some(old_path) = &old_path
+                && Some(old_path) != new_path.as_ref()
+            {
+                library::delete(old_path)?;
+            }
+
+            let mut metadata = existing;
+            if file_type == SyncFileType::Epub {
+                metadata.epub = path.map(|path| path.rsplit('/').next().unwrap().to_string());
+            }
+            if file_type == SyncFileType::Cover {
+                metadata.cover = path.map(str::to_string);
+            }
+
+            library::save_metadata(&metadata, &root)?;
+        }
+        if file_type == SyncFileType::Sasayaki && path.is_none() {
+            library::delete(&root.join(SASAYAKI_MATCH))?;
+        }
+
+        self.state
+            .books
+            .get_mut(key)
+            .unwrap()
+            .sources
+            .insert(file_type, reference.modified);
+
+        self.save()?;
+        if file_type == SyncFileType::Sasayaki {
+            app()
+                .emit("sync://match-changed", json!({ "key": key }))
+                .ok();
+        } else {
+            post_books_changed();
+        }
+        Ok(())
+    }
+
+    pub fn merge_book(&mut self, key: &str, remote: Option<&SyncBook>) -> SyncResult<()> {
+        let root = SyncStorage::resolve_book_directory(key);
+        if library::load_metadata_at(&root).is_some() {
+            self.prepare_book(&root);
+        }
+        let (Some(remote), Some(book)) = (remote, self.state.books.get(key).cloned()) else {
+            let merged = match remote {
+                Some(remote) => Some(remote.clone()),
+                None => self.load_book(key, None),
+            };
+            if let Some(merged) = merged {
+                self.apply_book(key, &merged)?;
+            }
+            return Ok(());
+        };
+
+        let replaced = remote.generation > book.generation && (book.attached || book.deleted);
+        if replaced || (remote.deleted && remote.generation >= book.generation) {
+            app()
+                .emit("sync://book-replaced", json!({ "key": key }))
+                .ok();
+        }
+
+        let mut local = self.load_book(key, Some(remote)).unwrap();
+        if replaced {
+            self.remove_book_files(key)?;
+            self.state
+                .books
+                .get_mut(key)
+                .unwrap()
+                .cleanup
+                .insert(book.generation);
+        }
+        if !book.attached && book.generation == 0 {
+            local.metadata = remote.metadata.clone();
+        }
+        if !book.attached && !book.deleted && !remote.deleted {
+            local.generation = remote.generation;
+        }
+        let mut merged = SyncBook::merge(&local, remote);
+        statistics::ReadingSession::reconcile(
+            &mut merged.sessions,
+            key,
+            statistics::statistics_reset_time(),
+        );
+        self.apply_book(key, &merged)
+    }
+
     fn on_change(&self) {
         crate::sync::gdrive::manager::schedule();
     }
@@ -131,11 +387,11 @@ impl SyncStorage {
         self.state = library::read_json(&self.storage_url()).unwrap_or_default();
     }
 
-    pub fn save(&self) -> SyncResult<()> {
+    fn save(&self) -> SyncResult<()> {
         save_json(self.storage_url(), self.state.clone())
     }
 
-    pub fn save_changes(&self, books_changed: bool) -> SyncResult<()> {
+    fn save_changes(&self, books_changed: bool) -> SyncResult<()> {
         self.save()?;
         if books_changed {
             post_books_changed();
@@ -328,7 +584,7 @@ impl SyncStorage {
         Some(book)
     }
 
-    pub fn apply_book(&mut self, key: &str, book: &SyncBook) -> SyncResult<()> {
+    fn apply_book(&mut self, key: &str, book: &SyncBook) -> SyncResult<()> {
         let old_record = self.state.books.get(key).cloned();
         let book_url = Self::book_directory(key, false);
         let existing = library::load_metadata_at(&book_url);
@@ -645,7 +901,7 @@ impl SyncStorage {
         self.mark_pending(&key)
     }
 
-    pub fn mark_file_changed(&mut self, key: &str, file_type: SyncFileType) {
+    fn mark_file_changed(&mut self, key: &str, file_type: SyncFileType) {
         let record = self.state.books.get_mut(key).unwrap();
         record.sources.insert(file_type, library::now_ms());
         record.pending = true;
@@ -691,7 +947,7 @@ impl SyncStorage {
         }
     }
 
-    pub fn clear_unused_cover(&mut self, key: &str, sessions: Option<&Sessions>) -> SyncResult<()> {
+    fn clear_unused_cover(&mut self, key: &str, sessions: Option<&Sessions>) -> SyncResult<()> {
         let record = self.state.books.get_mut(key).unwrap();
         if !record.deleted {
             return Ok(());
@@ -743,7 +999,7 @@ impl SyncStorage {
         Ok(())
     }
 
-    pub fn remove_book_files(&mut self, key: &str) -> SyncResult<()> {
+    fn remove_book_files(&mut self, key: &str) -> SyncResult<()> {
         let root = Self::resolve_book_directory(key);
         if let Some(mut metadata) = library::load_metadata_at(&root) {
             if let Some(epub) = &metadata.epub {

@@ -1,12 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
-use serde_json::json;
-use tauri::Emitter;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::library::{self, BookMetadata};
-use crate::sync::app;
 use crate::sync::client::{self, Content, GoogleDriveError, GoogleDriveFile};
 use crate::sync::gdrive::handler as drive;
 use crate::sync::gdrive::manager::{
@@ -110,7 +107,7 @@ async fn sync_state(book: Option<BookMetadata>) -> SyncResult<()> {
 
     let remote = changes().await?;
     let pending: Vec<String> = store()
-        .state
+        .state()
         .books
         .iter()
         .filter(|(_, record)| record.pending)
@@ -143,15 +140,18 @@ async fn sync_state(book: Option<BookMetadata>) -> SyncResult<()> {
         })
     };
     let unattached = store()
-        .state
+        .state()
         .books
         .values()
         .any(|record| !record.attached && !record.deleted);
-    if failed || unattached {
+    if unattached {
         return Ok(());
     }
-    if remote.contains(".shelves") || store().state.shelves_pending {
+    if remote.contains(".shelves") || store().state().shelves_pending {
         sync_shelves().await?;
+    }
+    if failed {
+        return Ok(());
     }
     {
         let mut manager = shared();
@@ -229,6 +229,8 @@ async fn load_layout() -> SyncResult<()> {
     let root = shared().cache.root.clone();
     let replaced = !root.is_empty() && root != layout.root;
     if replaced {
+        super::manager::stop_file_transfers().await;
+        task::check_cancellation()?;
         reset_connection(false)?;
     }
     if shared().cache.root.is_empty() && SyncStorage::has_data() {
@@ -292,7 +294,7 @@ async fn remote_state(
     task::check_cancellation()?;
 
     let versions = file_versions(&files);
-    let pending = store().state.books.get(key).map(|record| record.pending);
+    let pending = store().state().books.get(key).map(|record| record.pending);
     if files.len() == 1
         && pending == Some(false)
         && shared().cache.book_versions.get(key) == Some(&versions)
@@ -318,19 +320,14 @@ async fn sync_book(key: &str, listed: Option<Vec<GoogleDriveFile>>) -> SyncResul
         return Ok(());
     };
     let mut versions = file_versions(&files);
-    merge_book(key, remote.as_ref())?;
+    store().merge_book(key, remote.as_ref())?;
 
     let Some(book) = store().load_book(key, remote.as_ref()) else {
-        let mut store = store();
-        if let Some(record) = store.state.books.get_mut(key) {
-            record.pending = false;
-            record.cleanup.clear();
-            store.save()?;
-        }
+        store().stop_syncing(key)?;
         return Ok(());
     };
 
-    if book.needs_upload(remote.as_ref()) || files.len() > 1 {
+    if book.has_changes(remote.as_ref()) || files.len() > 1 {
         let written = write_state(&book, &format!("{key}.json"), &files).await?;
         versions = HashMap::from([(written.id, written.checksum)]);
         remote = Some(book.clone());
@@ -338,11 +335,10 @@ async fn sync_book(key: &str, listed: Option<Vec<GoogleDriveFile>>) -> SyncResul
 
     {
         let mut store = store();
-        if store.state.books[key].pending
+        if store.state().books[key].pending
             && store.load_book(key, remote.as_ref()).as_ref() == Some(&book)
         {
-            store.state.books.get_mut(key).unwrap().pending = false;
-            store.save()?;
+            store.clear_pending(key)?;
         }
     }
     shared()
@@ -393,50 +389,6 @@ async fn write_state<T: Serialize>(
     Ok(written)
 }
 
-pub(super) fn merge_book(key: &str, remote: Option<&SyncBook>) -> SyncResult<()> {
-    let mut store = store();
-    let root = SyncStorage::resolve_book_directory(key);
-    if library::load_metadata_at(&root).is_some() {
-        store.prepare_book(&root);
-    }
-    let (Some(remote), Some(book)) = (remote, store.state.books.get(key).cloned()) else {
-        let merged = match remote {
-            Some(remote) => Some(remote.clone()),
-            None => store.load_book(key, None),
-        };
-        if let Some(merged) = merged {
-            store.apply_book(key, &merged)?;
-        }
-        return Ok(());
-    };
-
-    let replaced = remote.generation > book.generation && (book.attached || book.deleted);
-    if replaced || (remote.deleted && remote.generation >= book.generation) {
-        app()
-            .emit("sync://book-replaced", json!({ "key": key }))
-            .ok();
-    }
-
-    let mut local = store.load_book(key, Some(remote)).unwrap();
-    if replaced {
-        store.remove_book_files(key)?;
-        store
-            .state
-            .books
-            .get_mut(key)
-            .unwrap()
-            .cleanup
-            .insert(book.generation);
-    }
-    if !book.attached && book.generation == 0 {
-        local.metadata = remote.metadata.clone();
-    }
-    if !book.attached && !book.deleted && !remote.deleted {
-        local.generation = remote.generation;
-    }
-    store.apply_book(key, &SyncBook::merge(&local, remote))
-}
-
 async fn sync_shelves() -> SyncResult<()> {
     let files = drive::children(&state_folder(), Some(".shelves.json")).await?;
     let remote = read_state(&files, SyncShelves::merge).await?;
@@ -450,7 +402,5 @@ async fn sync_shelves() -> SyncResult<()> {
         write_state(&merged, ".shelves.json", &files).await?;
     }
 
-    let mut store = store();
-    store.state.shelves_pending = SyncShelves::local() != merged;
-    store.save()
+    store().set_shelves_pending(SyncShelves::local() != merged)
 }

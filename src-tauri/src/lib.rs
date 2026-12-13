@@ -198,6 +198,7 @@ pub fn run() {
             sync::sync_clear_cache,
             sync::sync_authenticated,
             sync::gdrive::gdrive_sync_start,
+            sync::gdrive::gdrive_sync_resume,
             sync::gdrive::gdrive_sync_pause,
             sync::gdrive::gdrive_sync_stop,
             sync::gdrive::gdrive_sync_now,

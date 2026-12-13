@@ -131,7 +131,8 @@ async fn authorize() -> Result<(), String> {
     let refresh = tokens
         .refresh_token
         .ok_or("Google did not return a refresh token")?;
-    save_token("refreshToken", &refresh)
+    save_token("refreshToken", &refresh)?;
+    manager::reset_cursor().map_err(|error| error.to_string())
 }
 
 async fn post_token_form(

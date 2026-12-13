@@ -20,6 +20,11 @@ pub fn gdrive_sync_start() {
 }
 
 #[tauri::command]
+pub fn gdrive_sync_resume() {
+    manager::resume();
+}
+
+#[tauri::command]
 pub async fn gdrive_sync_pause() {
     manager::pause().await;
 }
@@ -59,7 +64,7 @@ pub fn gdrive_published_epub(app: AppHandle, id: String) -> bool {
     };
     let key: String = book.folder.nfc().collect();
     storage::shared()
-        .state
+        .state()
         .books
         .get(&key)
         .and_then(|record| record.files.get(&SyncFileType::Epub))

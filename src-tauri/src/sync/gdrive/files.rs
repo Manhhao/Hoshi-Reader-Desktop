@@ -3,8 +3,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use serde_json::json;
-use tauri::Emitter;
 use tokio::sync::Notify;
 use unicode_normalization::UnicodeNormalization;
 
@@ -17,9 +15,9 @@ use crate::sync::gdrive::manager::{
     self, Direction, Job, Moving, Phase, Progress, QueueItem, Transfer, TransferState, book_title,
     publish, record_book, shared, state_folder, store,
 };
-use crate::sync::gdrive::state::{merge_book, read_state};
-use crate::sync::model::{SyncBook, SyncError, SyncFileType, SyncResult, Timestamped};
-use crate::sync::storage::{self, SASAYAKI_MATCH, SyncRecord, SyncStorage};
+use crate::sync::gdrive::state::read_state;
+use crate::sync::model::{SyncBook, SyncError, SyncFileType, SyncResult};
+use crate::sync::storage::{SASAYAKI_MATCH, SyncRecord, SyncStorage};
 use crate::sync::{app, task};
 
 static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
@@ -50,8 +48,8 @@ pub(super) async fn run() -> SyncResult<bool> {
         result = task::concurrent(workers) => result,
         _ = ticker => Ok(()),
     };
-    manager::save_cache()?;
     result?;
+    manager::save_cache()?;
     if shared().cache.replaced_root && drive::remove_replaced().await.is_ok() {
         shared().cache.replaced_root = false;
         manager::save_cache()?;
@@ -59,8 +57,19 @@ pub(super) async fn run() -> SyncResult<bool> {
     Ok(listing.published.load(Ordering::SeqCst))
 }
 
+pub(super) async fn wait_for_priority_downloads() {
+    loop {
+        let notified = WAKE.notified();
+        if shared().priority == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
 async fn work(listing: &Listing) -> SyncResult<()> {
     loop {
+        task::check_cancellation()?;
         let notified = WAKE.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -87,12 +96,11 @@ async fn work(listing: &Listing) -> SyncResult<()> {
         let lock = lock(&job.key);
         let result = async {
             let _guard = client::cancellable(lock.lock()).await?;
-            let synced = sync_files(&job.key, listing).await;
+            sync_files(&job.key, listing).await?;
             if job.epub && wants_epub(&job.key) {
-                synced.and(download_file(&job.key, SyncFileType::Epub, &|_| {}, listing).await)
-            } else {
-                synced
+                download_file(&job.key, SyncFileType::Epub, &|_| {}, listing).await?;
             }
+            SyncResult::Ok(())
         }
         .await;
         let deferred = !job.epub && result.is_ok() && wants_epub(&job.key);
@@ -127,7 +135,7 @@ pub(super) fn lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 pub(super) fn missing_books() -> Vec<String> {
     store()
-        .state
+        .state()
         .books
         .iter()
         .filter(|(_, record)| missing_epub(record))
@@ -136,14 +144,7 @@ pub(super) fn missing_books() -> Vec<String> {
 }
 
 fn missing_epub(record: &SyncRecord) -> bool {
-    !record.deleted
-        && record.files.get(&SyncFileType::Epub).is_some_and(|file| {
-            file.value.is_some()
-                && record
-                    .sources
-                    .get(&SyncFileType::Epub)
-                    .is_none_or(|&source| source < file.modified)
-        })
+    record.needs_download(SyncFileType::Epub) && record.files[&SyncFileType::Epub].value.is_some()
 }
 
 type PendingFile = (SyncFileType, Direction, Option<u64>);
@@ -160,18 +161,15 @@ fn pending_files(
         .into_iter()
         .filter(|&file_type| !record.deleted || file_type == SyncFileType::Cover)
     {
-        let source = record.sources.get(&file_type).copied();
         let published = record.files.get(&file_type);
-        if record.attached
-            && source.is_some_and(|source| published.is_none_or(|file| file.modified < source))
-        {
+        if record.needs_upload(file_type) {
             let size = store
                 .source_url(key, file_type)
                 .and_then(|url| std::fs::metadata(url).ok())
                 .map_or(0, |metadata| metadata.len());
             files.push((file_type, Direction::Upload, Some(size)));
         } else if (file_type != SyncFileType::Epub || epub)
-            && published.is_some_and(|file| source.is_none_or(|source| source < file.modified))
+            && record.needs_download(file_type)
             && let Some(name) = published.and_then(|file| file.value.as_ref())
         {
             let size = listing.and_then(|listing| listing.size(key, record.generation, name));
@@ -205,7 +203,7 @@ fn count_sizes(listing: &Listing) {
         let store = store();
         keys.into_iter()
             .filter_map(|key| {
-                let record = store.state.books.get(&key)?;
+                let record = store.state().books.get(&key)?;
                 let files = pending_files(
                     &store,
                     &key,
@@ -265,7 +263,7 @@ fn end<T, E>(key: &str, result: &Result<T, E>) {
 
 fn wants_epub(key: &str) -> bool {
     let requested = shared().downloads.contains(key);
-    requested && store().state.books.get(key).is_some_and(missing_epub)
+    requested && store().state().books.get(key).is_some_and(missing_epub)
 }
 
 async fn sync_files(key: &str, listing: &Listing) -> SyncResult<()> {
@@ -286,27 +284,12 @@ async fn sync_files(key: &str, listing: &Listing) -> SyncResult<()> {
 }
 
 fn transfer_direction(record: &SyncRecord, epub: bool) -> Option<Direction> {
-    let (upload, download) = SyncFileType::ALL_CASES
+    let upload = SyncFileType::ALL_CASES
         .into_iter()
-        .filter(|&file_type| !record.deleted || file_type == SyncFileType::Cover)
-        .map(|file_type| {
-            let source = record.sources.get(&file_type).copied();
-            let published = record.files.get(&file_type).map(|file| file.modified);
-            (
-                record.attached
-                    && source
-                        .is_some_and(|source| published.is_none_or(|published| published < source)),
-                (file_type != SyncFileType::Epub || epub)
-                    && published
-                        .is_some_and(|published| source.is_none_or(|source| source < published)),
-            )
-        })
-        .fold(
-            (false, false),
-            |(upload, download), (file_upload, file_download)| {
-                (upload || file_upload, download || file_download)
-            },
-        );
+        .any(|kind| record.needs_upload(kind));
+    let download = SyncFileType::ALL_CASES
+        .into_iter()
+        .any(|kind| (kind != SyncFileType::Epub || epub) && record.needs_download(kind));
     match (upload, download) {
         (true, true) => Some(Direction::Both),
         (true, false) => Some(Direction::Upload),
@@ -317,14 +300,14 @@ fn transfer_direction(record: &SyncRecord, epub: bool) -> Option<Direction> {
 
 pub(super) fn enqueue(reset: bool) {
     let downloads = shared().downloads.clone();
-    let mut keys: Vec<String> = store().state.books.keys().cloned().collect();
-    keys.sort();
-    let (transfers, epubs, pending) = {
+    let (keys, transfers, epubs, pending) = {
         let store = store();
+        let mut keys: Vec<String> = store.state().books.keys().cloned().collect();
+        keys.sort();
         let pending: Vec<(String, Vec<PendingFile>)> = keys
             .iter()
             .map(|key| {
-                let record = &store.state.books[key];
+                let record = &store.state().books[key];
                 let files = pending_files(&store, key, record, downloads.contains(key), None);
                 (key.clone(), files)
             })
@@ -333,7 +316,7 @@ pub(super) fn enqueue(reset: bool) {
             .iter()
             .zip(&pending)
             .filter_map(|(key, (_, files))| {
-                let record = &store.state.books[key];
+                let record = &store.state().books[key];
                 let direction = transfer_direction(record, downloads.contains(key))?;
                 let metadata = (!record.deleted)
                     .then(|| library::load_metadata_at(&SyncStorage::book_directory(key, false)))
@@ -342,7 +325,7 @@ pub(super) fn enqueue(reset: bool) {
                     key: key.clone(),
                     title: metadata
                         .as_ref()
-                        .map(|metadata| metadata.title.clone())
+                        .map(library::display_title)
                         .unwrap_or_else(|| book_title(key, record.deleted)),
                     book_id: metadata.as_ref().map(|metadata| metadata.id.clone()),
                     cover: metadata.is_some_and(|metadata| metadata.cover.is_some()),
@@ -358,7 +341,7 @@ pub(super) fn enqueue(reset: bool) {
             .filter(|(_, files)| files.iter().any(|file| file.0 == SyncFileType::Epub))
             .map(|(key, _)| key.clone())
             .collect();
-        (transfers, epubs, pending)
+        (keys, transfers, epubs, pending)
     };
     {
         let mut manager = shared();
@@ -443,6 +426,17 @@ pub async fn download_book(
     book: &BookMetadata,
     on_progress: &(dyn Fn(f64) + Sync),
 ) -> SyncResult<BookMetadata> {
+    if crate::sync::settings().enable_sync && !crate::sync::auth::is_authenticated() {
+        return Err(
+            GoogleDriveError::Unavailable("Not authenticated\nPlease sign in".into()).into(),
+        );
+    }
+    if !manager::enabled() {
+        return Err(GoogleDriveError::Api(
+            "Turn on Google Drive sync to download this book.".into(),
+        )
+        .into());
+    }
     let key: String = book.folder.nfc().collect();
     manager::sync(Some(book.clone())).await;
     let (unsupported_format, error_message) = {
@@ -467,7 +461,7 @@ pub async fn download_book(
 
     let root = SyncStorage::book_directory(&book.folder, false);
     if store()
-        .state
+        .state()
         .books
         .get(&key)
         .is_some_and(|record| record.deleted)
@@ -476,7 +470,7 @@ pub async fn download_book(
     }
 
     let has_epub = store()
-        .state
+        .state()
         .books
         .get(&key)
         .and_then(|record| record.files.get(&SyncFileType::Epub))
@@ -506,38 +500,18 @@ pub async fn download_book(
 }
 
 async fn upload_file(key: &str, file_type: SyncFileType, listing: &Listing) -> SyncResult<()> {
-    let record = store().state.books[key].clone();
-    if !record.attached || (record.deleted && file_type != SyncFileType::Cover) {
+    let record = store().state().books[key].clone();
+    if !record.needs_upload(file_type) {
         return Ok(());
     }
-
-    let Some(&source) = record.sources.get(&file_type) else {
-        return Ok(());
-    };
-    if record
-        .files
-        .get(&file_type)
-        .is_some_and(|published| published.modified >= source)
-    {
-        return Ok(());
-    }
-
+    let source = record.sources[&file_type];
     let url = store().source_url(key, file_type);
     let Some(url) = url else {
-        let mut store = store();
-        let record = store.state.books.get_mut(key).unwrap();
-        record.files.insert(
-            file_type,
-            Timestamped {
-                modified: source,
-                value: None,
-            },
-        );
-        record.pending = true;
-        listing.published.store(true, Ordering::SeqCst);
-        return store.save_changes(false);
+        if store().publish_file(key, file_type, None, source, record.generation)? {
+            listing.published.store(true, Ordering::SeqCst);
+        }
+        return Ok(());
     };
-
     let file_name: String = url.file_name().unwrap().to_string_lossy().nfc().collect();
     let name = if file_type == SyncFileType::Sasayaki {
         format!("{source}-{file_name}")
@@ -545,11 +519,7 @@ async fn upload_file(key: &str, file_type: SyncFileType, listing: &Listing) -> S
         file_name
     };
 
-    if !can_publish(key, file_type, source, record.generation) {
-        return Ok(());
-    }
-
-    let total = std::fs::metadata(&url).map_or(0, |metadata| metadata.len());
+    let total = std::fs::metadata(&url)?.len();
     let meter = begin(key, file_type, Direction::Upload, total);
     let uploaded = listing
         .upload(
@@ -564,44 +534,18 @@ async fn upload_file(key: &str, file_type: SyncFileType, listing: &Listing) -> S
     end(key, &uploaded);
     uploaded?;
     task::check_cancellation()?;
-    if !can_publish(key, file_type, source, record.generation) {
-        return Ok(());
+    if store().publish_file(key, file_type, Some(name), source, record.generation)? {
+        listing.published.store(true, Ordering::SeqCst);
     }
-
-    let mut store = store();
-    let current = store.state.books.get_mut(key).unwrap();
-    if file_type == SyncFileType::Sasayaki
-        && current
-            .files
-            .get(&SyncFileType::Sasayaki)
-            .and_then(|file| file.value.as_ref())
-            .is_some_and(|published| *published != name)
-    {
-        current.cleanup.insert(record.generation);
-    }
-    current.files.insert(
-        file_type,
-        Timestamped {
-            modified: source,
-            value: Some(name),
-        },
-    );
-    current.pending = true;
-    listing.published.store(true, Ordering::SeqCst);
-    store.save_changes(false)
+    Ok(())
 }
 
-fn can_publish(key: &str, file_type: SyncFileType, source: i64, generation: i64) -> bool {
-    let store = store();
-    let record = &store.state.books[key];
-    record.generation == generation
-        && record.sources.get(&file_type) == Some(&source)
-        && (!record.deleted || file_type == SyncFileType::Cover)
-        && record
-            .files
-            .get(&file_type)
-            .map_or(i64::MIN, |file| file.modified)
-            <= source
+struct StagedDownload(std::path::PathBuf);
+
+impl Drop for StagedDownload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 async fn download_file(
@@ -610,27 +554,22 @@ async fn download_file(
     on_progress: &(dyn Fn(f64) + Sync),
     listing: &Listing,
 ) -> SyncResult<()> {
-    let record = store().state.books[key].clone();
-    if record.deleted && file_type != SyncFileType::Cover {
-        return Ok(());
-    }
-
-    let Some(reference) = record.files.get(&file_type).cloned() else {
-        return Ok(());
+    let (record, name) = {
+        let mut store = store();
+        let record = &store.state().books[key];
+        if !record.needs_download(file_type) {
+            return Ok(());
+        }
+        let reference = &record.files[&file_type];
+        let Some(name) = &reference.value else {
+            let reference = reference.clone();
+            return store.apply_downloaded_file(key, file_type, None, &reference);
+        };
+        (record.clone(), name.clone())
     };
-    if record
-        .sources
-        .get(&file_type)
-        .is_some_and(|&source| source >= reference.modified)
-    {
-        return Ok(());
-    }
-
+    let reference = &record.files[&file_type];
     let root = SyncStorage::book_directory(key, record.deleted);
 
-    let Some(name) = reference.value.clone() else {
-        return apply_downloaded_file(key, file_type, None, &reference);
-    };
     if record.deleted
         && statistics::load_folder(app(), key)
             .values()
@@ -655,35 +594,32 @@ async fn download_file(
     let downloaded = drive::download(&file, &progress).await;
     end(key, &downloaded);
     let data = downloaded?;
-
+    let temporary = library::app_dir(app()).join(format!(".download-{}", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, data).await.inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })?;
+    let staged = StagedDownload(temporary);
     task::check_cancellation()?;
 
-    {
-        let store = store();
-        let current = &store.state.books[key];
-        if current.generation != record.generation
-            || current.deleted != record.deleted
-            || current.files.get(&file_type) != Some(&reference)
-        {
-            return Ok(());
-        }
-        if current
-            .sources
-            .get(&file_type)
-            .is_some_and(|&source| source >= reference.modified)
-        {
-            return Ok(());
-        }
-    }
-
-    std::fs::create_dir_all(&root)?;
     let file_name = if file_type == SyncFileType::Sasayaki {
         SASAYAKI_MATCH.to_string()
     } else {
         name
     };
     let destination = root.join(&file_name);
-    storage::write_atomic(&destination, &data)?;
+    {
+        let store = store();
+        if !store
+            .state()
+            .books
+            .get(key)
+            .is_some_and(|current| current.can_apply_download(&record, file_type))
+        {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&root)?;
+        library::rename_retrying(&staged.0, &destination)?;
+    }
     if file_type == SyncFileType::Epub {
         let root = root.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -704,92 +640,25 @@ async fn download_file(
         root.file_name().unwrap().to_string_lossy(),
         file_name
     );
-    apply_downloaded_file(key, file_type, Some(&relative), &reference)
-}
-
-fn apply_downloaded_file(
-    key: &str,
-    file_type: SyncFileType,
-    path: Option<&str>,
-    reference: &Timestamped<Option<String>>,
-) -> SyncResult<()> {
-    let mut store = store();
-    let root = SyncStorage::book_directory(key, store.state.books[key].deleted);
-
-    if let Some(existing) = library::load_metadata_at(&root)
-        && file_type != SyncFileType::Sasayaki
-    {
-        let app_directory = library::app_dir(app());
-        let old_path = if file_type == SyncFileType::Epub {
-            existing.epub.as_ref().map(|epub| root.join(epub))
-        } else {
-            existing.cover.as_ref().map(|cover| {
-                if cover.starts_with('/') {
-                    std::path::PathBuf::from(cover)
-                } else {
-                    app_directory.join(cover)
-                }
-            })
-        };
-        let new_path = path.map(|path| app_directory.join(path));
-        if let Some(old_path) = &old_path
-            && Some(old_path) != new_path.as_ref()
-        {
-            library::delete(old_path)?;
-        }
-
-        let mut metadata = existing;
-        if file_type == SyncFileType::Epub {
-            metadata.epub = path.map(|path| path.rsplit('/').next().unwrap().to_string());
-        }
-        if file_type == SyncFileType::Cover {
-            metadata.cover = path.map(str::to_string);
-        }
-
-        library::save_metadata(&metadata, &root)?;
-    }
-    if file_type == SyncFileType::Sasayaki && path.is_none() {
-        library::delete(&root.join(SASAYAKI_MATCH))?;
-    }
-
-    store
-        .state
-        .books
-        .get_mut(key)
-        .unwrap()
-        .sources
-        .insert(file_type, reference.modified);
-
-    store.save()?;
-    if file_type == SyncFileType::Sasayaki {
-        app()
-            .emit("sync://match-changed", json!({ "key": key }))
-            .ok();
-    } else {
-        storage::post_books_changed();
-    }
-    Ok(())
+    store().apply_downloaded_file(key, file_type, Some(&relative), reference)
 }
 
 async fn cleanup_files(key: &str, listing: &Listing) -> SyncResult<()> {
-    let generations: Vec<i64> = store().state.books[key].cleanup.iter().copied().collect();
+    let generations: Vec<i64> = store().state().books[key].cleanup.iter().copied().collect();
     for generation in generations {
-        if store().state.books[key].pending {
+        if store().state().books[key].pending {
             return Ok(());
         }
 
         let files = drive::children(&state_folder(), Some(&format!("{key}.json"))).await?;
         let remote = read_state(&files, SyncBook::merge).await?;
-        merge_book(key, remote.as_ref())?;
+        store().merge_book(key, remote.as_ref())?;
 
         let Some(book) = store().load_book(key, remote.as_ref()) else {
             return Ok(());
         };
-        if book.needs_upload(remote.as_ref()) {
-            let mut store = store();
-            store.state.books.get_mut(key).unwrap().pending = true;
-
-            return store.save_changes(false);
+        if book.has_changes(remote.as_ref()) {
+            return store().mark_pending(key);
         }
 
         let folder = listing.folder(key, generation).await?;
@@ -811,7 +680,7 @@ async fn cleanup_files(key: &str, listing: &Listing) -> SyncResult<()> {
                     .iter()
                     .filter(|file| !file.is_folder() && Some(&file.name) != cover.as_ref())
                 {
-                    let current = store().state.books[key].clone();
+                    let current = store().state().books[key].clone();
                     let referenced = [SyncFileType::Epub, SyncFileType::Sasayaki]
                         .iter()
                         .filter_map(|file_type| current.files.get(file_type))
@@ -833,16 +702,7 @@ async fn cleanup_files(key: &str, listing: &Listing) -> SyncResult<()> {
             continue;
         }
 
-        let mut store = store();
-        store
-            .state
-            .books
-            .get_mut(key)
-            .unwrap()
-            .cleanup
-            .remove(&generation);
-
-        store.save()?;
+        store().finish_cleanup(key, generation)?;
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use reqwest::Method;
 use reqwest::header::CONTENT_LENGTH;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
@@ -328,7 +328,7 @@ async fn perform_request(
         }
         None => {}
     }
-    let permit = if on_progress.is_some() {
+    let permit = if uploading || on_progress.is_some() {
         None
     } else {
         Some(cancellable(LIMIT.acquire()).await?.unwrap())
@@ -395,6 +395,32 @@ async fn read_body(
     Ok(data)
 }
 
+struct UploadSnapshot(std::path::PathBuf);
+
+impl UploadSnapshot {
+    async fn create(path: &Path, offset: u64) -> Result<Self> {
+        async fn copy(path: &Path, offset: u64) -> std::io::Result<UploadSnapshot> {
+            let mut input = tokio::fs::File::open(path).await?;
+            input.seek(std::io::SeekFrom::Start(offset)).await?;
+            let target = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            let mut output = tokio::fs::File::create_new(&target).await?;
+            let snapshot = UploadSnapshot(target);
+            tokio::io::copy(&mut input, &mut output).await?;
+            output.flush().await?;
+            Ok(snapshot)
+        }
+        copy(path, offset)
+            .await
+            .map_err(|error| GoogleDriveError::Api(error.to_string()))
+    }
+}
+
+impl Drop for UploadSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub async fn write(
     content: Content<'_>,
     name: &str,
@@ -416,14 +442,18 @@ pub async fn write(
         format!("\r\n--{boundary}\r\nContent-Type: {content_type}\r\n\r\n").as_bytes(),
     );
     let suffix = format!("\r\n--{boundary}--\r\n").into_bytes();
+    let snapshot;
     let body = match content {
         Content::Data(data) => Body::Data([prefix, data, suffix].concat()),
-        Content::File(path, meter) => Body::File {
-            prefix,
-            path,
-            suffix,
-            meter: meter.clone(),
-        },
+        Content::File(path, meter) => {
+            snapshot = UploadSnapshot::create(path, 0).await?;
+            Body::File {
+                prefix,
+                path: &snapshot.0,
+                suffix,
+                meter: meter.clone(),
+            }
+        }
     };
     let path = file_id.map_or_else(|| "files".to_string(), |id| format!("files/{id}"));
     let content_type = format!("multipart/related; boundary={boundary}");
@@ -517,11 +547,17 @@ pub enum Upload {
 }
 
 async fn send_upload(
+    method: Method,
     build: impl Fn(&str) -> Result<reqwest::RequestBuilder>,
-    meter: &Meter,
+    meter: Option<&Meter>,
 ) -> Result<reqwest::Response> {
+    let connection = connection_id();
     let mut token = auth::access_token().map_err(GoogleDriveError::Unavailable)?;
-    for attempt in 0..5u32 {
+    let mut refreshed = false;
+    let mut attempt = 0;
+    loop {
+        check_connection(connection)?;
+        crate::sync::task::check_cancellation()?;
         if STOPPED.load(Ordering::SeqCst) {
             return Err(GoogleDriveError::Cancelled);
         }
@@ -530,48 +566,53 @@ async fn send_upload(
                 "No Internet connection.".to_string(),
             ));
         }
-        let connection = connection_id();
-        let permit = cancellable(LIMIT.acquire()).await?.unwrap();
-        let response = cancellable(watch(build(&token)?.send(), meter)).await???;
-        drop(permit);
+        let response = if let Some(meter) = meter {
+            cancellable(watch(build(&token)?.send(), meter)).await???
+        } else {
+            let _permit = cancellable(LIMIT.acquire()).await?.unwrap();
+            cancellable(build(&token)?.send()).await??
+        };
         check_connection(connection)?;
         crate::sync::task::check_cancellation()?;
         let status = response.status().as_u16();
-        if status == 401 && attempt == 0 {
+        if status == 401 && !refreshed {
             token = auth::refresh_access_token()
                 .await
                 .map_err(GoogleDriveError::unavailable)?;
+            refreshed = true;
             continue;
         }
-        if (status == 429 || status == 403) && attempt < 4 {
-            let error: Value =
-                serde_json::from_slice(&cancellable(response.bytes()).await??).unwrap_or_default();
-            if is_transient(&Method::PUT, status, &error) {
-                let jitter = Uuid::new_v4().as_u128() % BACKOFF.as_millis();
-                crate::sync::task::sleep(
-                    BACKOFF * 2u32.pow(attempt) + Duration::from_millis(jitter as u64),
-                )
-                .await?;
-                continue;
-            }
-            let message = error["error"]["message"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Request failed with status {status}"));
-            return Err(GoogleDriveError::Api(message));
+        if status < 400 || (method == Method::PUT && matches!(status, 404 | 410)) {
+            return Ok(response);
         }
-        return Ok(response);
+        if meter.is_some() && status >= 500 && attempt == 4 {
+            return Ok(response);
+        }
+        let error: Value =
+            serde_json::from_slice(&cancellable(response.bytes()).await??).unwrap_or_default();
+        if attempt < 4 && is_transient(&method, status, &error) {
+            let jitter = Uuid::new_v4().as_u128() % BACKOFF.as_millis();
+            crate::sync::task::sleep(
+                BACKOFF * 2u32.pow(attempt) + Duration::from_millis(jitter as u64),
+            )
+            .await?;
+            attempt += 1;
+            continue;
+        }
+        let message = error["error"]["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Request failed with status {status}"));
+        return Err(GoogleDriveError::Api(message));
     }
-    Err(GoogleDriveError::Unavailable(
-        "Too many requests.".to_string(),
-    ))
 }
 
 pub async fn start_upload(name: &str, parent: &str, total: u64) -> Result<String> {
     let body = json!({ "name": name, "parents": [parent] }).to_string();
     let response = send_upload(
+        Method::POST,
         |token| {
-            Ok(UPLOAD_CLIENT
+            Ok(SESSION_CLIENT
                 .post("https://www.googleapis.com/upload/drive/v3/files")
                 .query(&[("uploadType", "resumable")])
                 .bearer_auth(token)
@@ -580,7 +621,7 @@ pub async fn start_upload(name: &str, parent: &str, total: u64) -> Result<String
                 .header("X-Upload-Content-Length", total)
                 .body(body.clone()))
         },
-        &Meter::new(),
+        None,
     )
     .await?;
     let status = response.status().as_u16();
@@ -598,14 +639,15 @@ pub async fn start_upload(name: &str, parent: &str, total: u64) -> Result<String
 
 pub async fn upload_status(session: &str, total: u64) -> Result<Upload> {
     let response = send_upload(
+        Method::PUT,
         |token| {
-            Ok(UPLOAD_CLIENT
+            Ok(SESSION_CLIENT
                 .put(session)
                 .bearer_auth(token)
                 .header("Content-Range", format!("bytes */{total}"))
                 .header(CONTENT_LENGTH, 0))
         },
-        &Meter::new(),
+        None,
     )
     .await?;
     upload_result(response).await
@@ -618,12 +660,12 @@ pub async fn upload_from(
     total: u64,
     meter: &Arc<Meter>,
 ) -> Result<Upload> {
+    let snapshot = UploadSnapshot::create(path, offset).await?;
     let response = send_upload(
+        Method::PUT,
         |token| {
             meter.set(offset);
-            let mut file = std::fs::File::open(path)
-                .map_err(|error| GoogleDriveError::Api(error.to_string()))?;
-            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))
+            let file = std::fs::File::open(&snapshot.0)
                 .map_err(|error| GoogleDriveError::Api(error.to_string()))?;
             Ok(UPLOAD_CLIENT
                 .put(session)
@@ -641,13 +683,16 @@ pub async fn upload_from(
                     64 * 1024,
                 ))))
         },
-        meter,
+        Some(meter),
     )
     .await?;
     if response.status().is_server_error() {
         return upload_status(session, total).await;
     }
-    upload_result(response).await
+    match upload_result(response).await? {
+        Upload::Received(_) => upload_status(session, total).await,
+        result => Ok(result),
+    }
 }
 
 async fn upload_result(response: reqwest::Response) -> Result<Upload> {
@@ -661,9 +706,9 @@ async fn upload_result(response: reqwest::Response) -> Result<Upload> {
         .map_or(0, |last| last + 1);
     cancellable(response.bytes()).await??;
     match status {
-        200 | 201 => Ok(Upload::Done),
         308 => Ok(Upload::Received(received)),
         404 | 410 => Ok(Upload::Expired),
+        200..=399 => Ok(Upload::Done),
         status => Err(GoogleDriveError::Api(format!(
             "Request failed with status {status}"
         ))),

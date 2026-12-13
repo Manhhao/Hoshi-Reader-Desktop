@@ -25,6 +25,38 @@ pub struct ReadingSession {
 }
 
 impl ReadingSession {
+    pub fn reconcile(sessions: &mut Sessions, key: &str, reset_time: i64) {
+        for day in StatisticsDay::grouped(sessions, reset_time) {
+            let id = TtuStatistics::legacy_id(key, &day.date.to_string());
+            let Some(change) = sessions.get_mut(&id) else {
+                continue;
+            };
+            let Some(legacy) = &mut change.value else {
+                continue;
+            };
+            let end = legacy.ended_at;
+            let mut first = end;
+            for (other, item) in day.sessions {
+                let Some(session) = item.value else { continue };
+                if other == id || session.started_at >= end {
+                    continue;
+                }
+                first = first.min(session.started_at);
+                legacy.characters_read -= session.characters_read;
+                legacy.reading_time -= session.reading_time;
+            }
+            if first == end {
+                continue;
+            }
+            legacy.ended_at = first;
+            legacy.started_at = legacy.started_at.min(first);
+            if legacy.characters_read <= 0 || legacy.reading_time <= 0.0 {
+                change.value = None;
+            }
+            change.modified = library::now_ms();
+        }
+    }
+
     pub fn has_activity(&self) -> bool {
         self.characters_read > 0 || self.reading_time > 0.0
     }
@@ -125,7 +157,7 @@ pub fn load(root: &Path) -> Sessions {
     let Some(daily) = library::read_json::<Vec<TtuStatistics>>(&path) else {
         return HashMap::new();
     };
-    let key = root.file_name().unwrap().to_string_lossy();
+    let key = library::folder_key(root);
     let sessions = TtuStatistics::legacy_sessions(&daily, &key);
     library::write_book_json(&path, &sessions).ok();
     sessions

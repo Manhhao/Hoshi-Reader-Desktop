@@ -259,13 +259,13 @@
       }),
       listen("sync://books-changed", scheduleReload),
       getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-        invoke(focused ? "gdrive_sync_start" : "gdrive_sync_pause");
+        invoke(focused ? "gdrive_sync_resume" : "gdrive_sync_pause");
       }),
     ];
     const online = async () => {
       network.online = true;
       await configureSync();
-      invoke("gdrive_sync_start");
+      invoke("gdrive_sync_now");
     };
     const offline = () => {
       network.online = false;

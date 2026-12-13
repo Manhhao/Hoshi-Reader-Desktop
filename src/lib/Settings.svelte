@@ -1449,50 +1449,48 @@
                     </span>
                   </SettingRow>
                 {/if}
-                <button
-                  class="btn btn-ghost btn-sm -mx-2 h-auto min-h-8 flex-col items-stretch gap-1 px-2 py-1.5 text-sm font-normal"
-                  onclick={() => transfersDialog?.showModal()}
-                >
-                  <span class="flex items-center justify-between">
-                    Queue
-                    <span class="flex items-center gap-1">
-                      {#if driveStatus.progress}
-                        <span class="tabular-nums text-base-content/60">
-                          {driveStatus.progress.done} / {driveStatus.progress.total}
+                {#if driveStatus.progress || driveStatus.queue.length > 0}
+                  <button
+                    class="btn btn-ghost btn-sm -mx-2 h-auto min-h-8 flex-col items-stretch gap-1 px-2 py-1.5 text-sm font-normal"
+                    onclick={() => transfersDialog?.showModal()}
+                  >
+                    <span class="flex items-center justify-between">
+                      Queue
+                      <span class="flex items-center gap-1">
+                        {#if driveStatus.progress}
+                          <span class="tabular-nums text-base-content/60">
+                            {driveStatus.progress.done} / {driveStatus.progress.total}
+                          </span>
+                        {:else if failedBooks > 0}
+                          <span class="text-error">{failedBooks} failed</span>
+                        {:else}
+                          <span class="tabular-nums text-base-content/60">{driveStatus.queue.length}</span>
+                        {/if}
+                        <ChevronRight class="size-4 text-base-content/60" />
+                      </span>
+                    </span>
+                    {#if driveStatus.progress && flows.length === 0}
+                      <progress
+                        class="progress w-full"
+                        value={driveStatus.progress.done}
+                        max={driveStatus.progress.total}
+                      ></progress>
+                    {/if}
+                    {#each flows as { label, flow } (label)}
+                      <span class="flex flex-col gap-1 text-xs text-base-content/60">
+                        <span class="flex items-center justify-between">
+                          {label}
+                          <span class="tabular-nums">{byteSpeed(flow.speed)}</span>
                         </span>
-                      {:else if failedBooks > 0}
-                        <span class="text-error">{failedBooks} failed</span>
-                      {:else if driveStatus.queue.length > 0}
-                        <span class="tabular-nums text-base-content/60">{driveStatus.queue.length}</span>
-                      {:else if isChecking}
-                        <span class="text-base-content/60">Checking</span>
-                      {:else}
-                        <span class="text-base-content/60">Empty</span>
-                      {/if}
-                      <ChevronRight class="size-4 text-base-content/60" />
-                    </span>
-                  </span>
-                  {#if driveStatus.progress && flows.length === 0}
-                    <progress
-                      class="progress w-full"
-                      value={driveStatus.progress.done}
-                      max={driveStatus.progress.total}
-                    ></progress>
-                  {/if}
-                  {#each flows as { label, flow } (label)}
-                    <span class="flex flex-col gap-1 text-xs text-base-content/60">
-                      <span class="flex items-center justify-between">
-                        {label}
-                        <span class="tabular-nums">{byteSpeed(flow.speed)}</span>
+                        <progress class="progress w-full" value={flow.done} max={flow.total}></progress>
+                        <span class="flex items-center justify-between tabular-nums">
+                          {byteAmount(flow.done, flow.total)}
+                          <span>{flow.remaining === null ? "" : timeLeft(flow.remaining)}</span>
+                        </span>
                       </span>
-                      <progress class="progress w-full" value={flow.done} max={flow.total}></progress>
-                      <span class="flex items-center justify-between tabular-nums">
-                        {byteAmount(flow.done, flow.total)}
-                        <span>{flow.remaining === null ? "" : timeLeft(flow.remaining)}</span>
-                      </span>
-                    </span>
-                  {/each}
-                </button>
+                    {/each}
+                  </button>
+                {/if}
                 {#if driveStatus.errorMessage}
                   <p class="select-text whitespace-pre-line text-xs text-error">
                     {driveStatus.errorMessage}
