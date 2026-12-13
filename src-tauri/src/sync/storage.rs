@@ -51,7 +51,7 @@ impl SyncRecord {
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncState {
     pub books: HashMap<String, SyncRecord>,
@@ -67,6 +67,44 @@ static SHARED: LazyLock<Mutex<SyncStorage>> = LazyLock::new(Mutex::default);
 
 pub fn shared() -> MutexGuard<'static, SyncStorage> {
     SHARED.lock().unwrap()
+}
+
+type Write = Box<dyn FnOnce() + Send>;
+static WRITES: LazyLock<std::sync::mpsc::Sender<Write>> = LazyLock::new(|| {
+    let (sender, receiver) = std::sync::mpsc::channel::<Write>();
+    std::thread::spawn(move || {
+        for write in receiver {
+            write();
+        }
+    });
+    sender
+});
+
+pub fn wait_for_writes() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    WRITES
+        .send(Box::new(move || {
+            let _ = tx.send(());
+        }))
+        .unwrap();
+    rx.recv().unwrap();
+}
+
+pub fn queue_write(
+    path: PathBuf,
+    encode: impl FnOnce() -> SyncResult<Vec<u8>> + Send + 'static,
+) -> SyncResult<()> {
+    WRITES
+        .send(Box::new(move || {
+            if let Err(error) = encode().and_then(|bytes| write_atomic(&path, &bytes)) {
+                eprintln!("Failed to save {}: {error}", path.display());
+            }
+        }))
+        .map_err(|error| error.to_string().into())
+}
+
+pub fn save_json<T: Serialize + Send + 'static>(path: PathBuf, value: T) -> SyncResult<()> {
+    queue_write(path, move || Ok(serde_json::to_vec(&value)?))
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> SyncResult<()> {
@@ -89,11 +127,12 @@ impl SyncStorage {
     }
 
     pub fn reload(&mut self) {
+        wait_for_writes();
         self.state = library::read_json(&self.storage_url()).unwrap_or_default();
     }
 
     pub fn save(&self) -> SyncResult<()> {
-        write_atomic(&self.storage_url(), &serde_json::to_vec(&self.state)?)
+        save_json(self.storage_url(), self.state.clone())
     }
 
     pub fn save_changes(&self, books_changed: bool) -> SyncResult<()> {
@@ -159,7 +198,7 @@ impl SyncStorage {
                 continue;
             }
             if sessions.len() != count {
-                library::write_json(&root.join(statistics::STATISTICS_FILE), &sessions)?;
+                save_json(root.join(statistics::STATISTICS_FILE), sessions)?;
             }
             if is_archived(&root) {
                 continue;
@@ -374,7 +413,7 @@ impl SyncStorage {
         record.attached = true;
         let old_sessions = statistics::load(&root);
         if book.sessions != old_sessions {
-            library::write_json(&root.join(STATISTICS), &book.sessions)?;
+            save_json(root.join(STATISTICS), book.sessions.clone())?;
             books_changed = true;
         }
         if !book.deleted {
@@ -409,7 +448,7 @@ impl SyncStorage {
                 if bookmark_changed || modified != change.modified {
                     let bookmark = bookmark.as_mut().unwrap();
                     bookmark.last_modified = Some(library::ms_to_apple(change.modified));
-                    library::write_json(&root.join(library::BOOKMARK_FILE), bookmark)?;
+                    save_json(root.join(library::BOOKMARK_FILE), bookmark.clone())?;
                 }
             }
 
@@ -620,7 +659,7 @@ impl SyncStorage {
     ) -> SyncResult<()> {
         let key: String = folder.nfc().collect();
         self.prepare_book(root);
-        library::write_json(&root.join(SASAYAKI_MATCH), match_data)?;
+        library::write_book_json(&root.join(SASAYAKI_MATCH), match_data)?;
         self.mark_file_changed(&key, SyncFileType::Sasayaki);
         self.save_changes(false)
     }

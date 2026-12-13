@@ -96,6 +96,9 @@ fn restore_archive(archive_path: &Path, destination: &Path) -> Fallible {
 #[tauri::command(async)]
 pub fn backup_folder(app: AppHandle, folder: String, destination: String) -> Result<(), String> {
     let root = storage_dir(&app, &folder)?;
+    if folder == "Books" {
+        crate::sync::storage::wait_for_writes();
+    }
     archive_directory(&root, Path::new(&destination)).map_err(|error| error.to_string())
 }
 
@@ -109,6 +112,7 @@ pub async fn restore_folder(
     let destination = storage_dir(&app, &folder)?;
     if folder == "Books" {
         crate::sync::gdrive::manager::stop().await;
+        crate::sync::storage::wait_for_writes();
     }
     {
         let _engine = (folder == "Dictionaries").then(|| state.lock_for_update());

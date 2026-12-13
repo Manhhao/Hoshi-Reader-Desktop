@@ -371,15 +371,17 @@ pub fn load_match(app: &AppHandle, id: &str) -> Option<SasayakiMatchData> {
 }
 
 pub fn load_playback(app: &AppHandle, id: &str) -> Option<SasayakiPlayback> {
-    library::read_book_json(app, id, PLAYBACK_FILE)
+    load_sasayaki_playback(&library::book_dir(app, id)?)
 }
 
 pub fn load_sasayaki_playback(root: &Path) -> Option<SasayakiPlayback> {
+    crate::sync::storage::wait_for_writes();
     library::read_json(&root.join(PLAYBACK_FILE))
 }
 
 pub fn save_sasayaki_playback(playback: &SasayakiPlayback, root: &Path) -> Result<(), String> {
-    library::write_json(&root.join(PLAYBACK_FILE), playback)
+    crate::sync::storage::save_json(root.join(PLAYBACK_FILE), playback.clone())
+        .map_err(|error| error.to_string())
 }
 
 pub fn save_playback(playback: &mut SasayakiPlayback, root: &Path) -> Result<bool, String> {
@@ -427,14 +429,13 @@ pub fn sasayaki_load_playback(app: AppHandle, id: String) -> Option<SasayakiPlay
 
 #[tauri::command]
 pub fn sasayaki_save_playback(app: AppHandle, id: String, mut playback: SasayakiPlayback) {
+    let mut store = crate::sync::storage::shared();
     let Some(dir) = library::book_dir(&app, &id) else {
         return;
     };
     if save_playback(&mut playback, &dir) == Ok(true) {
         let folder = library::load_metadata_at(&dir).unwrap().folder;
-        crate::sync::storage::shared()
-            .handle_book_change(&folder)
-            .ok();
+        store.handle_book_change(&folder).ok();
     }
 }
 

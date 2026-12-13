@@ -42,6 +42,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     )
     .await
     .ok();
+    crate::sync::storage::wait_for_writes();
     update.install(bytes).map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
     if let Some(bundle) = std::env::current_exe()

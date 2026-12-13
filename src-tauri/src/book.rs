@@ -79,7 +79,7 @@ pub fn open_book(
                 .any(|href| info.chapter_info.contains_key(href))
     }) {
         let processed = library::process_book(&epub);
-        library::write_json(&root.join(library::BOOKINFO_FILE), &processed).ok();
+        library::write_book_json(&root.join(library::BOOKINFO_FILE), &processed).ok();
     }
     let mut metadata = library::load_metadata_at(&root).unwrap();
     metadata.last_access = library::now_apple();

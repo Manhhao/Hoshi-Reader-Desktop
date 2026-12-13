@@ -17,7 +17,7 @@ use crate::sync::storage::{self, SyncStorage};
 use crate::sync::task::{self, SyncTask};
 use crate::sync::{app, auth};
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleDriveSyncCache {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -710,6 +710,7 @@ fn cache_url() -> std::path::PathBuf {
 }
 
 pub(super) fn save_cache() -> SyncResult<()> {
-    let data = sync_format::encode(&shared().cache)?;
-    storage::write_atomic(&cache_url(), &data)
+    let manager = shared();
+    let cache = manager.cache.clone();
+    storage::queue_write(cache_url(), move || sync_format::encode(&cache))
 }

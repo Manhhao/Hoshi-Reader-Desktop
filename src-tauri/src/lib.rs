@@ -255,6 +255,7 @@ pub fn run() {
                     )
                     .await
                     .ok();
+                    sync::storage::wait_for_writes();
                     app.exit(0);
                 });
             }

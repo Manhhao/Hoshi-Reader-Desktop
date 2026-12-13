@@ -184,6 +184,11 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+pub(crate) fn write_book_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    crate::sync::storage::write_atomic(path, &data).map_err(|error| error.to_string())
+}
+
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let data = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
     fs::write(path, data).map_err(|error| error.to_string())
@@ -254,7 +259,7 @@ pub fn load_book_info(app: AppHandle, id: String) -> BookInfo {
 
 #[tauri::command(async)]
 pub fn load_bookmark(app: AppHandle, id: String) -> Option<Bookmark> {
-    read_book_json(&app, &id, BOOKMARK_FILE)
+    load_bookmark_at(&book_dir(&app, &id)?)
 }
 
 #[tauri::command(async)]
@@ -271,6 +276,7 @@ pub fn save_pages(app: AppHandle, id: String, pages: serde_json::Value) {
 
 #[tauri::command]
 pub fn mark_book_read(app: AppHandle, id: String, completed: i64) {
+    let mut store = crate::sync::storage::shared();
     let Some(dir) = book_dir(&app, &id) else {
         return;
     };
@@ -294,19 +300,18 @@ pub fn mark_book_read(app: AppHandle, id: String, completed: i64) {
         character_count,
         last_modified: Some(now_apple()),
     };
-    write_json(&dir.join(BOOKMARK_FILE), &bookmark).ok();
+    crate::sync::storage::save_json(dir.join(BOOKMARK_FILE), bookmark).ok();
     metadata.completed = Some(Timestamped {
         modified: now_ms(),
         value: Some(completed),
     });
     save_metadata(&metadata, &dir).ok();
-    crate::sync::storage::shared()
-        .handle_book_change(&metadata.folder)
-        .ok();
+    store.handle_book_change(&metadata.folder).ok();
 }
 
 #[tauri::command]
 pub fn set_book_completed(app: AppHandle, id: String, completed: Option<i64>) {
+    let mut store = crate::sync::storage::shared();
     let Some(dir) = book_dir(&app, &id) else {
         return;
     };
@@ -316,9 +321,7 @@ pub fn set_book_completed(app: AppHandle, id: String, completed: Option<i64>) {
         value: completed,
     });
     save_metadata(&metadata, &dir).ok();
-    crate::sync::storage::shared()
-        .handle_book_change(&metadata.folder)
-        .ok();
+    store.handle_book_change(&metadata.folder).ok();
 }
 
 #[tauri::command]
@@ -391,11 +394,11 @@ pub fn save_bookmark(
     progress: f64,
     character_count: usize,
 ) {
+    let mut store = crate::sync::storage::shared();
     let Some(dir) = book_dir(&app, &id) else {
         return;
     };
-    let path = dir.join(BOOKMARK_FILE);
-    let stored = read_json::<Bookmark>(&path);
+    let stored = load_bookmark_at(&dir);
     let bookmark = Bookmark {
         chapter_index,
         progress,
@@ -408,11 +411,9 @@ pub fn save_bookmark(
             Some(now_apple())
         },
     };
-    write_json(&path, &bookmark).ok();
+    crate::sync::storage::save_json(dir.join(BOOKMARK_FILE), bookmark).ok();
     let folder = load_metadata_at(&dir).unwrap().folder;
-    crate::sync::storage::shared()
-        .handle_book_change(&folder)
-        .ok();
+    store.handle_book_change(&folder).ok();
 }
 
 pub const APPLE_EPOCH: f64 = 978_307_200.0;
@@ -507,7 +508,7 @@ pub(crate) fn load_metadata_at(root: &Path) -> Option<BookMetadata> {
 }
 
 pub(crate) fn save_metadata(metadata: &BookMetadata, directory: &Path) -> Result<(), String> {
-    write_json(&directory.join(METADATA_FILE), metadata)
+    write_book_json(&directory.join(METADATA_FILE), metadata)
 }
 
 pub(crate) fn load_book_info_at(root: &Path) -> Option<BookInfo> {
@@ -515,6 +516,7 @@ pub(crate) fn load_book_info_at(root: &Path) -> Option<BookInfo> {
 }
 
 pub(crate) fn load_bookmark_at(root: &Path) -> Option<Bookmark> {
+    crate::sync::storage::wait_for_writes();
     read_json(&root.join(BOOKMARK_FILE))
 }
 
@@ -732,7 +734,7 @@ fn image_paths(content: &str, chapter_key: &str, manifest_keys: &HashSet<String>
 
 pub(crate) fn process_book_info(epub: &Epub, root: &Path) -> Result<(), String> {
     let info = process_book(epub);
-    write_json(&root.join(BOOKINFO_FILE), &info)?;
+    write_book_json(&root.join(BOOKINFO_FILE), &info)?;
 
     if let Some(bookmark) = load_bookmark_at(root) {
         let position = info.resolve_character_position(bookmark.character_count);
@@ -742,7 +744,8 @@ pub(crate) fn process_book_info(epub: &Epub, root: &Path) -> Result<(), String> 
             character_count: bookmark.character_count,
             last_modified: bookmark.last_modified,
         };
-        write_json(&root.join(BOOKMARK_FILE), &resolved)?;
+        crate::sync::storage::save_json(root.join(BOOKMARK_FILE), resolved)
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -978,7 +981,7 @@ pub fn import_book(app: AppHandle, path: String) -> Result<BookMetadata, String>
 
 fn book_characters(dir: &Path, meta: &BookMetadata) -> (usize, usize) {
     let info: Option<BookInfo> = read_json(&dir.join(BOOKINFO_FILE));
-    let bookmark: Option<Bookmark> = read_json(&dir.join(BOOKMARK_FILE));
+    let bookmark = load_bookmark_at(dir);
     let total = info
         .map(|info| info.character_count)
         .or(meta.character_count.map(|count| count as usize))
@@ -1007,7 +1010,7 @@ fn repair_missing_cover(dir: &Path, meta: &mut BookMetadata) {
         return;
     };
     meta.cover = Some(format!("{BOOKS_DIR}/{folder}/{name}"));
-    write_json(&dir.join(METADATA_FILE), meta).ok();
+    write_book_json(&dir.join(METADATA_FILE), meta).ok();
 }
 
 #[tauri::command(async)]
@@ -1175,7 +1178,7 @@ pub(crate) fn load_shelf_list(app: &AppHandle) -> ShelfList {
 }
 
 pub(crate) fn save_shelf_list(app: &AppHandle, shelves: &ShelfList) -> Result<(), String> {
-    write_json(&shelves_path(app), shelves)
+    write_book_json(&shelves_path(app), shelves)
 }
 
 pub type ShelfOrders = HashMap<String, Timestamped<Option<Vec<String>>>>;
@@ -1185,7 +1188,7 @@ pub(crate) fn load_shelf_orders(app: &AppHandle) -> ShelfOrders {
 }
 
 pub(crate) fn save_shelf_orders(app: &AppHandle, orders: &ShelfOrders) -> Result<(), String> {
-    write_json(&books_dir(app).join(SHELF_ORDERS_FILE), orders)
+    write_book_json(&books_dir(app).join(SHELF_ORDERS_FILE), orders)
 }
 
 fn update_shelf_order(app: &AppHandle, name: String, order: Option<Vec<String>>) {

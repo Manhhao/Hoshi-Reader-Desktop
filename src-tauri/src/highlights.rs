@@ -110,11 +110,11 @@ pub fn save(highlights: &[Highlight], root: &Path) -> Result<(), String> {
             );
         }
     }
-    library::write_json(&root.join(HIGHLIGHTS_FILE), &records)
+    library::write_book_json(&root.join(HIGHLIGHTS_FILE), &records)
 }
 
 pub fn save_records(records: &HighlightRecords, root: &Path) -> Result<(), String> {
-    library::write_json(&root.join(HIGHLIGHTS_FILE), records)
+    library::write_book_json(&root.join(HIGHLIGHTS_FILE), records)
 }
 
 #[tauri::command]
@@ -130,10 +130,11 @@ pub fn save_highlights(
     id: String,
     highlights: Vec<Highlight>,
 ) -> Result<(), String> {
+    let mut store = crate::sync::storage::shared();
     let root = library::book_dir(&app, &id).ok_or_else(|| format!("Book {id} was not found"))?;
     save(&highlights, &root)?;
     let folder = library::load_metadata_at(&root).unwrap().folder;
-    crate::sync::storage::shared()
+    store
         .handle_book_change(&folder)
         .map_err(|error| error.to_string())
 }
