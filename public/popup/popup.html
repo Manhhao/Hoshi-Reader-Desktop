@@ -189,13 +189,13 @@
         refreshNav();
       }
       async function redirectWithHistory(query) {
-        const count = await redirectLookup(query);
-        if (count > 0) {
+        const result = await redirectLookup(query);
+        if (result.count > 0) {
           backCount++;
           forwardCount = 0;
           refreshNav();
         }
-        return count;
+        return result;
       }
       async function kanjiRedirectWithHistory(character) {
         const data = await bridgeCall("popup-kanji", { character });
@@ -427,12 +427,11 @@
 
       async function searchTextRedirect(start) {
         const spans = [...searchTextEl.children];
-        const count = await webkit.messageHandlers.lookupRedirect.postMessage(
+        const entry = await lookupRedirect(
           spans.slice(start).map((span) => span.textContent).join(""),
+          document.getElementById("entries-container").scrollTop,
         );
-        if (!count) return;
-        const [entry] = await webkit.messageHandlers.getEntries.postMessage({ start: 0, count: 1 });
-        redirect(count, document.getElementById("entries-container").scrollTop);
+        if (!entry) return;
         const length = [...entry.matched].length;
         spans.forEach((span, i) => {
           span.classList.toggle("matched", i >= start && i < start + length);
@@ -457,11 +456,13 @@
         } else if (m?.hoshi === "search-text") {
           applySearchText(m.text, m.size);
         } else if (m?.hoshi === "redirect-result") {
-          window.__entries = m.entries;
-          window.dictionaryStyles = m.styles;
+          if (m.count) {
+            window.__entries = m.entries;
+            window.dictionaryStyles = m.styles;
+          }
           const reply = pendingReplies[m.id];
           delete pendingReplies[m.id];
-          if (reply) reply.resolve(m.count);
+          if (reply) reply.resolve({ count: m.count, entries: m.entries });
         } else if (
           m?.hoshi === "mine-result" ||
           m?.hoshi === "dupecheck-result" ||
