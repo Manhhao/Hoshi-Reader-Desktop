@@ -68,7 +68,10 @@ pub fn open_book(
     let root = library::book_dir(&app, &id).unwrap();
     let document = book_document(&epub);
     let info = library::load_book_info_at(&root);
-    if info.is_none() {
+    if info
+        .as_ref()
+        .is_none_or(|info| info.chapter_info.len() < document.spine.len())
+    {
         library::process_book_info(&epub, &root).ok();
     } else if info.is_some_and(|info| {
         info.images.is_none()
