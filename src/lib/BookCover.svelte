@@ -170,7 +170,7 @@
   });
 
   function depthOf(coverWidth: number) {
-    return Math.max(2, Math.round((coverWidth * 0.02 * scale) / 2) * 2) / scale;
+    return Math.max(4, Math.round((coverWidth * 0.02 * scale) / 2) * 2) / scale;
   }
 
   const coverWidth = $derived(width - depthOf(width));
