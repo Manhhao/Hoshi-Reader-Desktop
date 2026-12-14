@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::AppHandle;
 use tauri::ipc::Channel;
 use tokio::sync::mpsc;
@@ -17,25 +17,16 @@ mod backend;
 #[path = "transcriber/nakuru.rs"]
 mod backend;
 
-const TRANSCRIPT_FILE: &str = "sasayaki_transcript.json";
+mod sounds;
+mod transcript;
 
-#[derive(Serialize, Deserialize)]
-struct SasayakiTranscript {
-    through: f64,
-    duration: f64,
-    tokens: Vec<SasayakiToken>,
-}
+use crate::sync::storage::SASAYAKI_TRANSCRIPT as TRANSCRIPT_FILE;
+use transcript::{Part, Transcript};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct TranscriptProgress {
     through: f64,
     duration: f64,
-}
-
-impl SasayakiTranscript {
-    fn is_complete(&self) -> bool {
-        self.duration > 0.0 && self.through + 1.5 >= self.duration
-    }
 }
 
 #[derive(Serialize)]
@@ -47,6 +38,12 @@ pub enum Progress {
     Transcribing {
         through: f64,
         duration: f64,
+        remaining: Option<f64>,
+    },
+    #[cfg(target_os = "macos")]
+    Rechecking {
+        done: usize,
+        total: usize,
         remaining: Option<f64>,
     },
     Aligning,
@@ -79,7 +76,11 @@ pub async fn sasayaki_transcriber_status(app: AppHandle) -> &'static str {
 
 #[tauri::command(async)]
 pub fn sasayaki_load_transcript(app: AppHandle, id: String) -> Option<TranscriptProgress> {
-    library::read_book_json(&app, &id, TRANSCRIPT_FILE)
+    let saved = Transcript::load(&library::book_dir(&app, &id)?.join(TRANSCRIPT_FILE))?;
+    Some(TranscriptProgress {
+        through: saved.through,
+        duration: saved.duration,
+    })
 }
 
 #[tauri::command]
@@ -118,17 +119,11 @@ pub async fn sasayaki_transcribe(
     let duration = audio.duration;
 
     let mut playback = sasayaki::load_sasayaki_playback(&root).unwrap_or_default();
-    playback.audio_path = Some(path);
+    playback.audio_path = Some(path.clone());
     sasayaki::save_sasayaki_playback(&playback, &root).ok();
 
     let transcript_path = root.join(TRANSCRIPT_FILE);
-    let mut transcript = library::read_json::<SasayakiTranscript>(&transcript_path)
-        .filter(|saved| saved.duration == duration)
-        .unwrap_or(SasayakiTranscript {
-            through: 0.0,
-            duration,
-            tokens: Vec::new(),
-        });
+    let mut transcript = Transcript::open(&transcript_path, duration)?;
 
     progress(Progress::Transcribing {
         through: transcript.through,
@@ -137,7 +132,18 @@ pub async fn sasayaki_transcribe(
     });
     if !transcript.is_complete() {
         let (sender, mut events) = mpsc::unbounded_channel();
-        backend::start(&app, audio, transcript.through, performance, sender, cancel)?;
+        #[cfg(target_os = "macos")]
+        let audio = audio.clone();
+        backend::start(
+            &app,
+            audio,
+            transcript.through,
+            performance,
+            sender,
+            cancel.clone(),
+        )?;
+        let mut unsaved = Vec::new();
+        let mut through = transcript.through;
 
         let start = transcript.through;
         let mut first_result = None;
@@ -148,9 +154,9 @@ pub async fn sasayaki_transcribe(
                 Event::Download(fraction) => {
                     progress(Progress::Downloading { fraction });
                 }
-                Event::Tokens(tokens, through) => {
-                    transcript.tokens.extend(tokens);
-                    transcript.through = through;
+                Event::Tokens(tokens, end) => {
+                    unsaved.extend(tokens);
+                    through = end;
                     let elapsed = first_result
                         .get_or_insert_with(Instant::now)
                         .elapsed()
@@ -163,33 +169,158 @@ pub async fn sasayaki_transcribe(
                         duration,
                         remaining,
                     });
-                    if last_persist.elapsed() > Duration::from_secs(15) {
+                    if through > transcript.through
+                        && last_persist.elapsed() > Duration::from_secs(15)
+                    {
                         last_persist = Instant::now();
-                        library::write_json(&transcript_path, &transcript).ok();
+                        transcript.append(
+                            &transcript_path,
+                            Part::new(transcript.through, through, &unsaved, false),
+                        )?;
+                        unsaved.clear();
                     }
                 }
                 Event::Finish(result) => error = result,
             }
+        }
+        if error.is_none() && !cancel.is_cancelled() {
+            through = duration;
+        }
+        if through > transcript.through || !unsaved.is_empty() {
+            transcript.append(
+                &transcript_path,
+                Part::new(transcript.through, through, &unsaved, false),
+            )?;
         }
         if let Some(error) = error {
             return Err(error);
         }
     }
 
-    if transcript.tokens.is_empty() {
+    let tokens = transcript.main_tokens();
+    if tokens.is_empty() {
         return Ok(());
     }
-    library::write_json(&transcript_path, &transcript).ok();
 
     progress(Progress::Aligning);
     let book = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        sasayaki::build_source(&book, &id).map(|source| aligner::align(&source, &transcript.tokens))
-    })
-    .await
-    .unwrap()?;
+    let measuring = cancel.clone();
+    let (source, transcript, mut tokens, mut result) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let source = sasayaki::build_source(&book, &id)?;
+            if transcript.is_complete()
+                && transcript.sounds.is_none()
+                && let Some(ranges) = sounds::measure(path.as_ref(), duration, &measuring)
+            {
+                transcript.save_sounds(&transcript_path, ranges)?;
+            }
+            let result = aligner::align(
+                &source,
+                &tokens,
+                transcript.sounds.as_deref().unwrap_or_default(),
+            );
+            Ok::<_, String>((source, transcript, tokens, result))
+        })
+        .await
+        .unwrap()?;
+
+    if transcript.is_complete() {
+        #[cfg(target_os = "macos")]
+        let transcript = {
+            let mut transcript = transcript;
+            let gaps = aligner::rechecks(&source, &result.matches);
+            let total = gaps.len();
+            let unchecked: Vec<_> = gaps
+                .into_iter()
+                .filter(|(range, _)| {
+                    !transcript
+                        .rechecks()
+                        .any(|p| p.from == range.start && p.to == range.end)
+                })
+                .collect();
+            let started = Instant::now();
+            for (index, (range, text)) in unchecked.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let left = unchecked.len() - index;
+                progress(Progress::Rechecking {
+                    done: total - left,
+                    total,
+                    remaining: (index > 0)
+                        .then(|| started.elapsed().as_secs_f64() / index as f64 * left as f64),
+                });
+                let heard = recheck(&app, audio.clone(), range, &cancel).await?;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let original: Vec<_> = tokens
+                    .iter()
+                    .filter(|t| t.start >= range.start && t.end <= range.end)
+                    .cloned()
+                    .collect();
+                let text = &source.text[text.clone()];
+                let better =
+                    aligner::exact_count(&heard, text) > aligner::exact_count(&original, text);
+                let part = Part::new(
+                    range.start,
+                    range.end,
+                    if better { &heard } else { &[] },
+                    true,
+                );
+                transcript.append(&root.join(TRANSCRIPT_FILE), part)?;
+            }
+            transcript
+        };
+        progress(Progress::Aligning);
+        result = tauri::async_runtime::spawn_blocking(move || {
+            let sounds = transcript.sounds.as_deref().unwrap_or_default();
+            if transcript.rechecks().next().is_some() {
+                transcript.apply_rechecks(&mut tokens);
+                result = aligner::align(&source, &tokens, sounds);
+            }
+            aligner::fill_gaps(&mut result, &source, &tokens, sounds);
+            result
+        })
+        .await
+        .unwrap();
+    }
     let folder = library::load_metadata_at(&root).unwrap().folder;
     crate::sync::storage::shared()
         .save_sasayaki_match(&result, &folder, &root)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+async fn recheck(
+    app: &AppHandle,
+    mut audio: backend::Audio,
+    range: &std::ops::Range<f64>,
+    cancel: &CancellationToken,
+) -> Result<Vec<SasayakiToken>, String> {
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let job = cancel.child_token();
+    audio.end = range.end + 3.0;
+    backend::start(
+        app,
+        audio,
+        (range.start - 3.0).max(0.0),
+        0,
+        sender,
+        job.clone(),
+    )?;
+    let _guard = job.drop_guard();
+    let mut heard = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            Event::Tokens(tokens, _) => heard.extend(
+                tokens
+                    .into_iter()
+                    .filter(|t| t.start >= range.start && t.end <= range.end),
+            ),
+            Event::Finish(Some(error)) if !cancel.is_cancelled() => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(heard)
 }

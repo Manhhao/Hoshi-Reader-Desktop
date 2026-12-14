@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::sasayaki::{
@@ -10,12 +12,13 @@ const MAX_BLOCK: usize = 2000;
 const MAX_SECONDS_PER_CHARACTER: f64 = 0.7;
 const DURATION_OVERHEAD: f64 = 1.0;
 const MAX_EDGE: usize = 12;
-const MAX_INTERPOLATED: usize = 8;
-const MAX_INTERPOLATED_GAP: f64 = 2.5;
 const END_PADDING: f64 = 0.3;
 const LEADING_GAP: f64 = 0.5;
 const CHARACTER_SPAN: f64 = 0.15;
-const START_LEAD: f64 = 0.2;
+const START_LEAD: f64 = 0.15;
+const SOUND_LEAD: f64 = 0.06;
+const SOUND_PADDING: f64 = 0.1;
+const COMMA_PAUSE: f64 = 0.4;
 const EXACT_WINDOW: usize = 20;
 const EXACT_SHARE: usize = 4;
 
@@ -66,7 +69,11 @@ struct Span {
     upper: usize,
 }
 
-pub fn align(source: &Source, tokens: &[SasayakiToken]) -> SasayakiMatchData {
+pub fn align(
+    source: &Source,
+    tokens: &[SasayakiToken],
+    sounds: &[Range<f64>],
+) -> SasayakiMatchData {
     let book: Vec<char> = source
         .text
         .iter()
@@ -95,7 +102,7 @@ pub fn align(source: &Source, tokens: &[SasayakiToken]) -> SasayakiMatchData {
         }
     }
 
-    cut(source, &times)
+    cut(source, &times, sounds)
 }
 
 fn normalize(character: char) -> char {
@@ -293,7 +300,8 @@ fn difference(old: &[char], new: &[char]) -> (Vec<bool>, Vec<bool>) {
     (removed, inserted)
 }
 
-fn cut(source: &Source, times: &[Option<Timing>]) -> SasayakiMatchData {
+fn cut(source: &Source, times: &[Option<Timing>], sounds: &[Range<f64>]) -> SasayakiMatchData {
+    let mut comma_cuts = HashSet::new();
     let mut matches: Vec<SasayakiMatch> = Vec::new();
     let mut unmatched = 0;
     for chapter in &source.chapters {
@@ -303,8 +311,10 @@ fn cut(source: &Source, times: &[Option<Timing>]) -> SasayakiMatchData {
                 continue;
             }
 
-            let previous = matches.last().map(|previous| previous.end_time);
-            if let Some(span) = time(start, index, chapter, times, previous) {
+            if let Some(span) = time(start, index, chapter, times, sounds, matches.last()) {
+                if !source.sentence_ends[index] && index + 1 != chapter.end() {
+                    comma_cuts.insert((chapter.chapter_index, span.lower - chapter.start));
+                }
                 matches.push(SasayakiMatch {
                     id: format!("{}-{}", chapter.chapter_index, span.lower - chapter.start),
                     start_time: span.from,
@@ -313,6 +323,12 @@ fn cut(source: &Source, times: &[Option<Timing>]) -> SasayakiMatchData {
                     chapter_index: chapter.chapter_index,
                     start: span.lower - chapter.start,
                     length: span.upper - span.lower + 1,
+                    times: Some(
+                        times[span.lower..=span.upper]
+                            .iter()
+                            .map(|t| t.map(|t| ((t.start - span.from) * 100.0).round() as i64))
+                            .collect(),
+                    ),
                 });
             } else {
                 unmatched += 1;
@@ -323,11 +339,28 @@ fn cut(source: &Source, times: &[Option<Timing>]) -> SasayakiMatchData {
 
     matches.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
     for index in 0..matches.len() {
-        let limit = matches
-            .get(index + 1)
-            .map_or(f64::INFINITY, |next| next.start_time);
-        let end = matches[index].end_time;
-        matches[index].end_time = end.max((end + END_PADDING).min(limit));
+        let cue = &matches[index];
+        let next = matches.get(index + 1);
+        let limit = next.map_or(f64::INFINITY, |next| next.start_time);
+        let continues = next.is_some_and(|next| {
+            next.chapter_index == cue.chapter_index && next.start == cue.start + cue.length
+        });
+        let sound = last_sound(cue, sounds);
+        let short_pause = sound.is_some_and(|i| {
+            sounds
+                .get(i + 1)
+                .is_some_and(|next| next.start - sounds[i].end < COMMA_PAUSE)
+        });
+        matches[index].end_time =
+            if continues && comma_cuts.contains(&(cue.chapter_index, cue.start)) && short_pause {
+                cue.end_time.max(limit)
+            } else if let Some(i) = sound
+                && sounds[i].end < limit
+            {
+                (sounds[i].end + SOUND_PADDING).min(limit)
+            } else {
+                cue.end_time.max((cue.end_time + END_PADDING).min(limit))
+            };
     }
 
     SasayakiMatchData {
@@ -335,6 +368,15 @@ fn cut(source: &Source, times: &[Option<Timing>]) -> SasayakiMatchData {
         unmatched,
         images: source.images.clone(),
     }
+}
+
+fn last_sound(cue: &SasayakiMatch, sounds: &[Range<f64>]) -> Option<usize> {
+    let last = cue.times.as_ref()?.iter().flatten().next_back()?;
+    let start = cue.start_time + *last as f64 / 100.0;
+    let index = sounds
+        .partition_point(|s| s.start <= start)
+        .checked_sub(1)?;
+    (sounds[index].end >= start).then_some(index)
 }
 
 fn is_boundary(source: &Source, chapter: &Chapter, start: usize, index: usize) -> bool {
@@ -353,7 +395,8 @@ fn time(
     index: usize,
     chapter: &Chapter,
     times: &[Option<Timing>],
-    previous: Option<f64>,
+    sounds: &[Range<f64>],
+    previous: Option<&SasayakiMatch>,
 ) -> Option<Span> {
     let low = start.saturating_sub(EXACT_WINDOW).max(chapter.start);
     let high = (index + EXACT_WINDOW).min(chapter.end() - 1);
@@ -365,7 +408,7 @@ fn time(
     }
     let timed: Vec<usize> = (start..=index).filter(|&i| times[i].is_some()).collect();
     let (Some(&first), Some(&last)) = (timed.first(), timed.last()) else {
-        return interpolate(start, index, chapter, times, previous);
+        return None;
     };
 
     let first_timing = times[first].unwrap();
@@ -386,11 +429,22 @@ fn time(
     } else {
         from = from.max(first_timing.end - CHARACTER_SPAN);
     }
-    from -= START_LEAD;
+    let continues = previous.is_some_and(|p| {
+        p.chapter_index == chapter.chapter_index && chapter.start + p.start + p.length == lower
+    });
+    let earliest =
+        previous
+            .map_or(0.0, |p| p.end_time)
+            .max(if continues { 0.0 } else { first_timing.start });
+    let before = sounds.partition_point(|s| s.start <= first_timing.end);
+    if before > 0 && sounds[before - 1].start >= earliest {
+        from = sounds[before - 1].start - SOUND_LEAD;
+    } else {
+        from -= START_LEAD;
+    }
 
     if !within_budget(from, to, upper - lower + 1) {
-        return trim(start, index, &timed, times)
-            .or_else(|| interpolate(start, index, chapter, times, previous));
+        return trim(start, index, &timed, times);
     }
 
     Some(Span {
@@ -431,40 +485,123 @@ fn trim(start: usize, index: usize, timed: &[usize], times: &[Option<Timing>]) -
     })
 }
 
-fn interpolate(
-    start: usize,
-    index: usize,
-    chapter: &Chapter,
-    times: &[Option<Timing>],
-    previous: Option<f64>,
-) -> Option<Span> {
-    let length = index - start + 1;
-    if length > MAX_INTERPOLATED || start <= chapter.start || index + 1 >= chapter.end() {
-        return None;
-    }
-    let previous_end = times[start - 1]?.end;
-    let next_start = times[index + 1]?.start;
-    if next_start <= previous_end || next_start - previous_end > MAX_INTERPOLATED_GAP {
-        return None;
-    }
-
-    let mut from = (previous_end + END_PADDING).min(next_start);
-    if let Some(previous) = previous {
-        from = from.max(previous);
-    }
-
-    if !within_budget(from, next_start, length) {
-        return None;
-    }
-
-    Some(Span {
-        from,
-        to: next_start,
-        lower: start,
-        upper: index,
-    })
-}
-
 fn within_budget(from: f64, to: f64, span: usize) -> bool {
     to > from && (to - from) <= DURATION_OVERHEAD + MAX_SECONDS_PER_CHARACTER * span as f64
+}
+
+struct Gap<'a> {
+    chapter: &'a Chapter,
+    previous: &'a SasayakiMatch,
+    next: &'a SasayakiMatch,
+    #[cfg(target_os = "macos")]
+    after: Option<&'a SasayakiMatch>,
+}
+
+fn gaps<'a>(source: &'a Source, matches: &'a [SasayakiMatch]) -> Vec<Gap<'a>> {
+    let mut gaps = Vec::new();
+    let mut ordered: Vec<_> = matches.iter().collect();
+    ordered.sort_by_key(|m| (m.chapter_index, m.start));
+    for group in ordered.chunk_by(|a, b| a.chapter_index == b.chapter_index) {
+        let chapter = source
+            .chapters
+            .iter()
+            .find(|c| c.chapter_index == group[0].chapter_index)
+            .unwrap();
+        for (i, &previous) in group.iter().enumerate().take(group.len() - 1) {
+            let next = group[i + 1];
+            if previous.start + previous.length < next.start {
+                gaps.push(Gap {
+                    chapter,
+                    previous,
+                    next,
+                    #[cfg(target_os = "macos")]
+                    after: group.get(i + 2).copied(),
+                });
+            }
+        }
+    }
+    gaps.sort_by(|a, b| a.previous.start_time.total_cmp(&b.previous.start_time));
+    gaps
+}
+
+#[cfg(target_os = "macos")]
+pub fn rechecks(source: &Source, matches: &[SasayakiMatch]) -> Vec<(Range<f64>, Range<usize>)> {
+    gaps(source, matches)
+        .into_iter()
+        .filter_map(|gap| {
+            let from = gap.previous.start_time;
+            let to = gap.after.map_or(gap.next.end_time, |m| m.start_time);
+            let end = gap
+                .after
+                .map_or(gap.next.start + gap.next.length, |m| m.start);
+            let base = gap.chapter.start;
+            (to > from).then_some((from..to, base + gap.previous.start..base + end))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn exact_count(tokens: &[SasayakiToken], text: &[char]) -> usize {
+    let speech = Speech::new(tokens);
+    let mut counts = vec![0; speech.characters.len() + 1];
+    for c in text.iter().copied().map(normalize) {
+        let mut diagonal = 0;
+        for (i, &spoken) in speech.characters.iter().enumerate() {
+            let old = counts[i + 1];
+            counts[i + 1] = if c == spoken {
+                diagonal + 1
+            } else {
+                old.max(counts[i])
+            };
+            diagonal = old;
+        }
+    }
+    *counts.last().unwrap()
+}
+
+pub fn fill_gaps(
+    data: &mut SasayakiMatchData,
+    source: &Source,
+    tokens: &[SasayakiToken],
+    sounds: &[Range<f64>],
+) {
+    if sounds.is_empty() {
+        return;
+    }
+    let heard: Vec<_> = tokens
+        .iter()
+        .filter(|t| RE_CHARACTER.is_match(&t.text))
+        .collect();
+    let mut filled = Vec::new();
+    for gap in gaps(source, &data.matches) {
+        let next = gap.next;
+        let index = sounds.partition_point(|s| s.start <= gap.previous.end_time);
+        let limit = sounds.partition_point(|s| s.start < next.start_time);
+        if index >= limit {
+            continue;
+        }
+        let first = sounds[index].start;
+        if heard
+            .iter()
+            .any(|t| t.end > first && t.start < next.start_time)
+        {
+            continue;
+        }
+        let start = gap.previous.start + gap.previous.length;
+        let length = next.start - start;
+        let offset = gap.chapter.start + start;
+        filled.push(SasayakiMatch {
+            id: format!("{}-{start}", next.chapter_index),
+            start_time: first - SOUND_LEAD,
+            end_time: sounds[limit - 1].end.min(next.start_time),
+            text: source.text[offset..offset + length].iter().collect(),
+            chapter_index: next.chapter_index,
+            start,
+            length,
+            times: Some(vec![None; length]),
+        });
+    }
+    data.matches.extend(filled);
+    data.matches
+        .sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
 }

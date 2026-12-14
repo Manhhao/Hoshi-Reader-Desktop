@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn hoshi_transcribe(
         path: *const c_char,
         from: f64,
+        to: f64,
         context: *mut c_void,
         on_download: extern "C" fn(*mut c_void, f64),
         on_tokens: extern "C" fn(*mut c_void, *const c_char, f64),
@@ -21,7 +22,9 @@ unsafe extern "C" {
     fn hoshi_transcribe_release(handle: *mut c_void);
 }
 
+#[derive(Clone)]
 pub struct Audio {
+    pub end: f64,
     path: CString,
     pub duration: f64,
 }
@@ -32,7 +35,11 @@ pub fn prepare(path: &str) -> Result<Audio, String> {
     if duration < 0.0 {
         return Err("Could not read audio".into());
     }
-    Ok(Audio { path, duration })
+    Ok(Audio {
+        path,
+        duration,
+        end: 0.0,
+    })
 }
 
 struct Transcription(*mut c_void);
@@ -57,6 +64,7 @@ pub fn start(
         hoshi_transcribe(
             audio.path.as_ptr(),
             from,
+            audio.end,
             Box::into_raw(Box::new(events)).cast(),
             on_download,
             on_tokens,

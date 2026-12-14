@@ -98,6 +98,7 @@ export type SasayakiMatch = {
   chapterIndex: number;
   start: number;
   length: number;
+  times?: (number | null)[];
 };
 
 export type SasayakiImage = {

@@ -8,6 +8,7 @@
   type Progress =
     | { state: "downloading"; fraction: number }
     | { state: "transcribing"; through: number; duration: number; remaining: number | null }
+    | { state: "rechecking"; done: number; total: number; remaining: number | null }
     | { state: "aligning" };
   type Transcript = { through: number; duration: number };
 
@@ -115,6 +116,8 @@
         return `Downloading model… ${Math.floor(progress.fraction * 100)}%`;
       case "transcribing":
         return `Transcribing ${timeString(progress.through)} / ${timeString(progress.duration)}`;
+      case "rechecking":
+        return `Rechecking gaps ${progress.done} / ${progress.total}`;
       case "aligning":
         return "Aligning…";
       default:
@@ -193,7 +196,7 @@
           <span class="loading loading-spinner loading-sm"></span>
           <div class="flex flex-col">
             <span class="text-sm tabular-nums">{progressLabel(progress)}</span>
-            {#if progress?.state === "transcribing" && progress.remaining !== null}
+            {#if (progress?.state === "transcribing" || progress?.state === "rechecking") && progress.remaining !== null}
               <span class="text-xs text-base-content/60">
                 {progress.remaining < 60 ? "less than 1 min left" : `about ${Math.ceil(progress.remaining / 60)} min left`}
               </span>

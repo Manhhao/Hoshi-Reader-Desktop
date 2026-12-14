@@ -16,6 +16,21 @@ struct SasayakiTranscriber {
         case localeUnavailable
     }
     
+    static func clip(_ file: AVAudioFile, from start: Double, to end: Double, at url: URL) throws {
+        let format = file.processingFormat
+        let output = try AVAudioFile(forWriting: url, settings: format.settings,
+                                     commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+        let limit = min(file.length, AVAudioFramePosition(end * format.sampleRate))
+        file.framePosition = AVAudioFramePosition(start * format.sampleRate)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 65536)!
+        while file.framePosition < limit {
+            try Task.checkCancellation()
+            try file.read(into: buffer, frameCount: AVAudioFrameCount(min(65536, limit - file.framePosition)))
+            if buffer.frameLength == 0 { break }
+            try output.write(from: buffer)
+        }
+    }
+
     static func transcribe(
         file: AVAudioFile,
         from startTime: Double,
@@ -27,7 +42,6 @@ struct SasayakiTranscriber {
         }) else {
             throw TranscriptionError.localeUnavailable
         }
-        file.framePosition = AVAudioFramePosition(startTime * file.processingFormat.sampleRate)
         
         let transcriber = SpeechTranscriber(
             locale: locale,

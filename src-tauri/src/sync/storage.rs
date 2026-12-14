@@ -915,7 +915,7 @@ impl SyncStorage {
     ) -> SyncResult<()> {
         let key: String = folder.nfc().collect();
         self.prepare_book(root);
-        library::write_book_json(&root.join(SASAYAKI_MATCH), match_data)?;
+        write_atomic(&root.join(SASAYAKI_MATCH), &serde_json::to_vec(match_data)?)?;
         self.mark_file_changed(&key, SyncFileType::Sasayaki);
         self.save_changes(false)
     }

@@ -36,9 +36,11 @@ pub struct SasayakiMatch {
     pub chapter_index: usize,
     pub start: usize,
     pub length: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub times: Option<Vec<Option<i64>>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SasayakiToken {
     pub text: String,
     pub start: f64,
@@ -356,6 +358,7 @@ fn match_cues(source: Source, cues: &[SasayakiCue]) -> SasayakiMatchData {
             chapter_index: range.chapter_index,
             start: index - range.start,
             length: chars.len(),
+            times: None,
         });
     }
 

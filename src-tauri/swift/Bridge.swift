@@ -38,6 +38,7 @@ func audioDuration(path: UnsafePointer<CChar>) -> Double {
 func transcribe(
     path: UnsafePointer<CChar>,
     from startTime: Double,
+    to endTime: Double,
     context: UnsafeMutableRawPointer,
     onDownload: @convention(c) (UnsafeMutableRawPointer, Double) -> Void,
     onTokens: @convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>, Double) -> Void,
@@ -57,7 +58,21 @@ func transcribe(
         if #available(macOS 26.0, *) {
             do {
                 let file = try AVAudioFile(forReading: url)
-                try await SasayakiTranscriber.transcribe(file: file, from: startTime) { fraction in
+                let clip = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+                defer {
+                    if endTime > 0 {
+                        try? FileManager.default.removeItem(at: clip)
+                    }
+                }
+                let input: AVAudioFile
+                if endTime > 0 {
+                    try SasayakiTranscriber.clip(file, from: startTime, to: endTime, at: clip)
+                    input = try AVAudioFile(forReading: clip)
+                } else {
+                    file.framePosition = AVAudioFramePosition(startTime * file.processingFormat.sampleRate)
+                    input = file
+                }
+                try await SasayakiTranscriber.transcribe(file: input, from: startTime) { fraction in
                     if !transcription.finished {
                         onDownload(pointer(), fraction)
                     }
