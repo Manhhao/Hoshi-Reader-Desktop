@@ -358,12 +358,9 @@ pub fn load_archived(app: &AppHandle, reset_time: i64) -> Vec<BookStatistics> {
 
 #[tauri::command(async)]
 pub fn load_all_statistics(app: AppHandle, reset_time: i64) -> Vec<BookStatistics> {
-    let mut books: Vec<BookStatistics> = library::load_all_books(&app)
+    let mut books: Vec<BookStatistics> = library::book_dirs(&app)
         .iter()
-        .filter_map(|book| {
-            let root = book_directory(&app, &book.folder)?;
-            book_statistics(book, &root, false, reset_time)
-        })
+        .filter_map(|(root, book)| book_statistics(book, root, false, reset_time))
         .collect();
     books.extend(load_archived(&app, reset_time));
     books

@@ -23,6 +23,7 @@
     Search,
     Trash2,
   } from "@lucide/svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import BookCover from "./BookCover.svelte";
   import PageHeader from "./PageHeader.svelte";
   import ReadingOverview from "./ReadingOverview.svelte";
@@ -138,6 +139,56 @@
     return sortedBooks.filter(
       (book) => displayTitle(book).toLowerCase().includes(needle) || book.author?.toLowerCase().includes(needle),
     );
+  });
+
+  const gap = 20;
+  const padding = 20;
+
+  let shelfWidth = $state(0);
+  let shelfHeight = $state(0);
+  let scrollTop = $state(0);
+
+  function trackScroll(node: HTMLElement) {
+    const update = () => (scrollTop = node.scrollTop);
+    update();
+    node.addEventListener("scroll", update);
+    return () => node.removeEventListener("scroll", update);
+  }
+
+  const columns = $derived(
+    shellConfig.bookshelfLayout === "List" ? 1 : Math.max(1, Math.floor((shelfWidth - 2 * padding + gap) / (160 + gap))),
+  );
+  const rowGap = $derived(shellConfig.bookshelfLayout === "List" ? 0 : gap);
+  const rows = $derived(
+    Array.from({ length: Math.ceil(visibleBooks.length / columns) }, (_, row) =>
+      visibleBooks.slice(row * columns, (row + 1) * columns),
+    ),
+  );
+  const rowHeights = $derived.by(() => {
+    shelfWidth;
+    return new SvelteMap<number, number>();
+  });
+
+  const rowTops = $derived.by(() => {
+    const heights = [...rowHeights.values()];
+    const tileWidth = (shelfWidth - 2 * padding - (columns - 1) * gap) / columns;
+    const fallback = shellConfig.bookshelfLayout === "List" ? 48 : tileWidth / 0.709 + 60;
+    const estimate = heights.length ? heights.reduce((sum, height) => sum + height, 0) / heights.length : fallback;
+
+    const tops = [0];
+    for (let row = 0; row < rows.length; row++) tops.push(tops[row] + (rowHeights.get(row) ?? estimate) + rowGap);
+    return tops;
+  });
+
+  const shownRows = $derived.by(() => {
+    const top = scrollTop - padding - shelfHeight;
+    const bottom = scrollTop - padding + shelfHeight * 2;
+
+    let first = 0;
+    while (first < rows.length - 1 && rowTops[first + 1] <= top) first++;
+    let last = first;
+    while (last < rows.length - 1 && rowTops[last + 1] < bottom) last++;
+    return { first, last };
   });
 
   let isSelecting = $state(false);
@@ -608,6 +659,7 @@
     onkeydown={(e) => e.key === "Enter" && selectBook(book)}
     oncontextmenu={(e) => showMenu(book, e)}
     onpointerdown={(e) => startDrag(e, index)}
+    bind:offsetHeight={null, (height: number) => rowHeights.set(index, height)}
     class="row-hover focus-visible:bg-base-200 {isSelecting && selectedIds.includes(book.id)
       ? 'bg-base-300'
       : ''} {canReorder ? 'cursor-grab' : 'cursor-pointer'} {sort.index === index ? 'opacity-40' : ''}"
@@ -722,7 +774,12 @@
       No Results
     </div>
   {:else if shellConfig.bookshelfLayout === "List"}
-    <div class="flex-1 overflow-y-auto">
+    <div
+      class="flex-1 overflow-y-auto"
+      bind:clientWidth={shelfWidth}
+      bind:clientHeight={shelfHeight}
+      {@attach trackScroll}
+    >
       <table class="table table-sm table-pin-rows table-fixed [&_:is(th,td):first-child]:ps-5 [&_:is(th,td):last-child]:pe-5">
         <thead>
           <tr>
@@ -734,23 +791,62 @@
           </tr>
         </thead>
         <tbody use:sort.container>
-          {#each visibleBooks as book, index (book.id)}
-            {@render bookRow(book, index)}
-          {/each}
+          {#if canReorder}
+            {#each visibleBooks as book, index (book.id)}
+              {@render bookRow(book, index)}
+            {/each}
+          {:else}
+            {@const { first, last } = shownRows}
+            {#if first > 0}
+              <tr class="border-0" style:height="{rowTops[first]}px"></tr>
+            {/if}
+            {#each visibleBooks.slice(first, last + 1) as book, offset (book.id)}
+              {@render bookRow(book, first + offset)}
+            {/each}
+            {#if last < rows.length - 1}
+              <tr class="border-0" style:height="{rowTops[rows.length] - rowTops[last + 1]}px"></tr>
+            {/if}
+          {/if}
         </tbody>
       </table>
     </div>
   {:else}
-    <div class="flex-1 overflow-y-auto [scrollbar-gutter:stable]">
-      <div
-        class="grid content-start gap-5 p-5"
-        style="grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));"
-        use:sort.container
-      >
-        {#each visibleBooks as book, index (book.id)}
-          {@render bookTile(book, index)}
-        {/each}
-      </div>
+    <div
+      class="flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+      bind:clientWidth={shelfWidth}
+      bind:clientHeight={shelfHeight}
+      {@attach trackScroll}
+    >
+      {#if canReorder}
+        <div
+          class="grid content-start gap-5 p-5"
+          style="grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));"
+          use:sort.container
+        >
+          {#each visibleBooks as book, index (book.id)}
+            {@render bookTile(book, index)}
+          {/each}
+        </div>
+      {:else}
+        {@const { first, last } = shownRows}
+        <div
+          class="flex flex-col gap-5 px-5"
+          style:padding-top="{padding + rowTops[first]}px"
+          style:padding-bottom="{padding + rowTops[rows.length] - rowTops[last + 1]}px"
+        >
+          {#each rows.slice(first, last + 1) as row, offset (first + offset)}
+            <div
+              class="grid gap-5"
+              style:grid-template-columns="repeat({columns}, minmax(0, 1fr))"
+              bind:offsetHeight={null, (height: number) => rowHeights.set(first + offset, height)}
+            >
+              {#each row as book, column (book.id)}
+                {@render bookTile(book, (first + offset) * columns + column)}
+              {/each}
+            </div>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/if}
 

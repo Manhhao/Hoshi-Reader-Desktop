@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use rbook::Epub;
 use rbook::epub::manifest::EpubManifestEntry;
@@ -28,6 +29,10 @@ const ARCHIVED_COVER: &str = "cover_archived.jpg";
 const SHELVES_FILE: &str = "shelves.json";
 const SHELF_ORDERS_FILE: &str = "shelf_orders.json";
 const SERIES_FILE: &str = "series.json";
+const COVER_CACHE_BYTES: usize = 64 << 20;
+
+static BOOK_DIRS: LazyLock<Mutex<HashMap<String, PathBuf>>> = LazyLock::new(Default::default);
+static COVERS: LazyLock<Mutex<Covers>> = LazyLock::new(Default::default);
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -488,15 +493,20 @@ pub(crate) fn sanitize_file_name(title: &str) -> String {
 }
 
 pub(crate) fn book_dir(app: &AppHandle, id: &str) -> Option<PathBuf> {
-    fs::read_dir(books_dir(app))
+    let mut dirs = BOOK_DIRS.lock().unwrap();
+    let cached = dirs.get(id);
+    if cached.is_some_and(|dir| load_metadata_at(dir).is_some_and(|metadata| metadata.id == id)) {
+        return cached.cloned();
+    }
+
+    *dirs = fs::read_dir(books_dir(app))
         .ok()?
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
-        .find(|path| {
-            read_json::<BookMetadata>(&path.join(METADATA_FILE))
-                .is_some_and(|metadata| metadata.id == id)
-        })
+        .filter_map(|path| Some((load_metadata_at(&path)?.id, path)))
+        .collect();
+    dirs.get(id).cloned()
 }
 
 pub(crate) fn load_metadata(app: &AppHandle, id: &str) -> Option<BookMetadata> {
@@ -533,6 +543,10 @@ pub(crate) fn delete(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn load_all_books(app: &AppHandle) -> Vec<BookMetadata> {
+    book_dirs(app).into_iter().map(|(_, book)| book).collect()
+}
+
+pub(crate) fn book_dirs(app: &AppHandle) -> Vec<(PathBuf, BookMetadata)> {
     fs::read_dir(books_dir(app))
         .into_iter()
         .flatten()
@@ -540,7 +554,7 @@ pub(crate) fn load_all_books(app: &AppHandle) -> Vec<BookMetadata> {
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
-        .filter_map(|path| load_metadata_at(&path))
+        .filter_map(|path| Some((path.clone(), load_metadata_at(&path)?)))
         .collect()
 }
 
@@ -597,6 +611,7 @@ pub fn book_epub_path(app: &AppHandle, id: &str) -> Option<PathBuf> {
     find_path(&dir, &metadata.epub?)
 }
 
+#[cfg(windows)]
 pub(crate) fn cover_bytes(app: &AppHandle, id: &str) -> Option<(Vec<u8>, String)> {
     let path = cover_path(app, id)?;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -607,6 +622,48 @@ pub(crate) fn cover_path(app: &AppHandle, id: &str) -> Option<PathBuf> {
     let metadata = load_metadata(app, id)?;
     let path = find_path(&app_dir(app), &metadata.cover?)?;
     path.is_file().then_some(path)
+}
+
+type CoverKey = (PathBuf, SystemTime, u32);
+
+#[derive(Default)]
+struct Covers {
+    images: HashMap<CoverKey, Vec<u8>>,
+    order: VecDeque<CoverKey>,
+    size: usize,
+}
+
+impl Covers {
+    fn insert(&mut self, key: CoverKey, bytes: Vec<u8>) {
+        if self.images.contains_key(&key) {
+            return;
+        }
+
+        self.size += bytes.len();
+        self.order.push_back(key.clone());
+        self.images.insert(key, bytes);
+        while self.size > COVER_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.size -= self.images.remove(&oldest).map_or(0, |bytes| bytes.len());
+        }
+    }
+}
+
+fn fitted_cover(path: &Path, max: u32) -> Option<Vec<u8>> {
+    let key = (
+        path.to_path_buf(),
+        fs::metadata(path).ok()?.modified().ok()?,
+        max,
+    );
+    if let Some(bytes) = COVERS.lock().unwrap().images.get(&key) {
+        return Some(bytes.clone());
+    }
+
+    let bytes = fit_image(fs::read(path).ok()?, max);
+    COVERS.lock().unwrap().insert(key, bytes.clone());
+    Some(bytes)
 }
 
 pub(crate) fn thumb_size(request: &Request<Vec<u8>>) -> Option<u32> {
@@ -621,7 +678,7 @@ pub(crate) fn fit_image(bytes: Vec<u8>, max: u32) -> Vec<u8> {
         return bytes;
     }
 
-    let scaled = img.resize(max, max, image::imageops::FilterType::Lanczos3);
+    let scaled = img.resize(max, max, image::imageops::FilterType::Triangle);
     let mut out = Vec::new();
     let encoded = if matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Png)) {
         scaled
@@ -1416,21 +1473,20 @@ pub fn cover_protocol(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Ve
     let id = request.uri().path().trim_start_matches('/');
     let max = thumb_size(&request);
 
-    let found = if let Some(book_id) = id.strip_prefix("archive/") {
-        archived_book_dir(app, book_id)
-            .and_then(|dir| fs::read(dir.join(STATISTICS_COVER)).ok())
-            .map(|bytes| (mime_for("jpg"), bytes))
+    let path = if let Some(book_id) = id.strip_prefix("archive/") {
+        archived_book_dir(app, book_id).map(|dir| dir.join(STATISTICS_COVER))
     } else {
-        cover_bytes(app, id).map(|(bytes, ext)| (mime_for(&ext), bytes))
+        cover_path(app, id)
     };
-    let Some((mime, bytes)) = found else {
+    let bytes = path.as_deref().and_then(|path| match max {
+        Some(max) => fitted_cover(path, max),
+        None => fs::read(path).ok(),
+    });
+    let (Some(path), Some(bytes)) = (path, bytes) else {
         return Response::builder().status(404).body(Vec::new()).unwrap();
     };
     Response::builder()
-        .header(CONTENT_TYPE, mime)
-        .body(match max {
-            Some(m) => fit_image(bytes, m),
-            None => bytes,
-        })
+        .header(CONTENT_TYPE, mime_for(&path.to_string_lossy()))
+        .body(bytes)
         .unwrap()
 }
