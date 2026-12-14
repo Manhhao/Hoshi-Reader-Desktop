@@ -301,77 +301,81 @@ window.hoshiReader = {
     },
     
     collectSasayakiCueRanges(cues) {
-        const cueRanges = new Map();
         if (!cues.length) {
             return [];
         }
-        
-        let index = 0;
-        let current = cues[0];
-        let start = current.start;
-        let end = start + current.length;
-        let cursor = 0;
-        let segment = null;
-        
-        const flushSegment = (node) => {
-            if (!segment) {
-                return;
-            }
-            
-            const ranges = cueRanges.get(segment.id) || [];
-            ranges.push({ node, start: segment.start, end: segment.end });
-            cueRanges.set(segment.id, ranges);
-            segment = null;
-        };
-        
-        const advanceCue = () => {
-            index += 1;
-            current = cues[index];
-            if (current) {
-                start = current.start;
-                end = start + current.length;
-            }
-        };
-        
-        let node;
+
+        const brackets = ['「」', '『』', '（）', '()', '【】', '〈〉', '《》', '〔〕', '｛｝', '{}', '［］', '[]'];
+        const leading = new Set('…‥─―—');
+        const nodes = [];
+        const letters = [];
+        const chars = [];
+        const offsets = [0];
         const walker = this.createWalker();
-        while (current && (node = walker.nextNode())) {
-            const text = node.textContent;
-            let i = 0;
-            while (i < text.length && current) {
-                const char = String.fromCodePoint(text.codePointAt(i));
-                const next = i + char.length;
+        let node;
+        let offset = 0;
+        while ((node = walker.nextNode())) {
+            const start = offset;
+            for (const char of node.textContent) {
                 if (this.isMatchableChar(char)) {
-                    if (cursor >= start && cursor < end) {
-                        if (!segment) {
-                            segment = { id: current.id, start: i, end: next };
-                        } else {
-                            segment.end = next;
-                        }
-                    } else {
-                        flushSegment(node);
-                    }
-                    cursor += 1;
-                    if (cursor === end) {
-                        flushSegment(node);
-                        advanceCue();
-                    }
-                } else if (segment) {
-                    segment.end = next;
-                } else if (cursor > start && cursor < end) {
-                    segment = { id: current.id, start: i, end: next };
+                    letters.push(chars.length);
                 }
-                i = next;
+                chars.push(char);
+                offset += char.length;
+                offsets.push(offset);
             }
-            flushSegment(node);
+            if (start < offset) {
+                nodes.push({ node, start, end: offset });
+            }
         }
-        
-        return cues.map(cue => ({
-            id: cue.id,
-            ranges: cueRanges.get(cue.id) || []
-        }));
+
+        let first = 0;
+        let previousEnd = 0;
+        return cues.map(({ id, start, length }) => {
+            const ranges = [];
+            let from = letters[start];
+            if (from === undefined || !length) {
+                return { id, ranges };
+            }
+            let to = letters[Math.min(start + length, letters.length) - 1] + 1;
+            const balance = ([open, close]) => {
+                let count = 0;
+                for (let i = from; i < to; i++) {
+                    if (chars[i] === open) count++;
+                    if (chars[i] === close) count--;
+                }
+                return count;
+            };
+            const before = brackets.find(pair => pair[0] === chars[from - 1]);
+            const after = brackets.find(pair => pair[1] === chars[to]);
+            const includeBefore = before && balance(before) < 0;
+            const includeAfter = after && balance(after) > 0;
+            if (includeBefore) from--;
+            if (includeAfter) to++;
+
+            while (to < chars.length && !this.isMatchableChar(chars[to]) &&
+                !/\s/u.test(chars[to]) && !brackets.some(pair => pair.includes(chars[to]))) {
+                to++;
+            }
+            let mark = from;
+            while (leading.has(chars[mark - 1])) mark--;
+            if (!this.isMatchableChar(chars[mark - 1])) from = mark;
+            from = Math.max(previousEnd, from);
+            previousEnd = to;
+
+            while (first < nodes.length && nodes[first].end <= offsets[from]) first++;
+            for (let i = first; i < nodes.length && nodes[i].start < offsets[to]; i++) {
+                const part = nodes[i];
+                ranges.push({
+                    node: part.node,
+                    start: Math.max(offsets[from] - part.start, 0),
+                    end: Math.min(offsets[to], part.end) - part.start
+                });
+            }
+            return { id, ranges };
+        });
     },
-    
+
     applySasayakiCues(cues) {
         this.resetSasayakiCues();
         
