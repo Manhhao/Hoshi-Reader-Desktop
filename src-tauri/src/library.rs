@@ -358,7 +358,7 @@ pub fn remove_book_epub(app: AppHandle, id: String) -> Result<(), String> {
         if cover.starts_with(&dir) {
             delete(&cover)?;
         }
-        metadata.cover = Some(format!("{BOOKS_DIR}/{}/{ARCHIVED_COVER}", metadata.folder));
+        metadata.cover = Some(relative_cover_path(&dir, ARCHIVED_COVER));
         cover_changed = true;
     }
 
@@ -510,11 +510,18 @@ pub(crate) fn book_dir(app: &AppHandle, id: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn load_metadata(app: &AppHandle, id: &str) -> Option<BookMetadata> {
-    read_book_json(app, id, METADATA_FILE)
+    load_metadata_at(&book_dir(app, id)?)
 }
 
 pub(crate) fn load_metadata_at(root: &Path) -> Option<BookMetadata> {
-    read_json(&root.join(METADATA_FILE))
+    let mut metadata: BookMetadata = read_json(&root.join(METADATA_FILE))?;
+    if metadata.folder.ends_with('.')
+        && let Some(cover) = &metadata.cover
+        && let Some(name) = cover.strip_prefix(&format!("{BOOKS_DIR}/{}/", metadata.folder))
+    {
+        metadata.cover = Some(relative_cover_path(root, name));
+    }
+    Some(metadata)
 }
 
 pub(crate) fn save_metadata(metadata: &BookMetadata, directory: &Path) -> Result<(), String> {
@@ -556,6 +563,13 @@ pub(crate) fn book_dirs(app: &AppHandle) -> Vec<(PathBuf, BookMetadata)> {
         .filter(|path| path.is_dir())
         .filter_map(|path| Some((path.clone(), load_metadata_at(&path)?)))
         .collect()
+}
+
+fn relative_cover_path(dir: &Path, name: &str) -> String {
+    format!(
+        "{BOOKS_DIR}/{}/{name}",
+        dir.file_name().unwrap().to_string_lossy()
+    )
 }
 
 pub(crate) fn cover_url(app: &AppHandle, book: &BookMetadata) -> Option<PathBuf> {
@@ -1008,7 +1022,7 @@ pub fn import_book(app: AppHandle, path: String) -> Result<BookMetadata, String>
         let bytes = entry.read_bytes().ok()?;
         fs::remove_file(dir.join(ARCHIVED_COVER)).ok();
         fs::write(dir.join(name), bytes).ok()?;
-        Some(format!("{BOOKS_DIR}/{folder}/{name}"))
+        Some(relative_cover_path(&dir, name))
     });
 
     let existing = load_metadata_at(&dir);
@@ -1053,9 +1067,6 @@ fn repair_missing_cover(dir: &Path, meta: &mut BookMetadata) {
     if meta.cover.is_some() {
         return;
     }
-    let Some(folder) = dir.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
     let Some(name) = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -1066,7 +1077,7 @@ fn repair_missing_cover(dir: &Path, meta: &mut BookMetadata) {
     else {
         return;
     };
-    meta.cover = Some(format!("{BOOKS_DIR}/{folder}/{name}"));
+    meta.cover = Some(relative_cover_path(dir, &name));
     write_book_json(&dir.join(METADATA_FILE), meta).ok();
 }
 
@@ -1085,7 +1096,7 @@ pub fn list_books(app: AppHandle) -> Vec<BookListItem> {
             if !dir.is_dir() {
                 return None;
             }
-            let mut meta: BookMetadata = read_json(&dir.join(METADATA_FILE))?;
+            let mut meta = load_metadata_at(&dir)?;
             repair_missing_cover(&dir, &mut meta);
             let (characters_read, characters_total) = book_characters(&dir, &meta);
             let epub_removed =
