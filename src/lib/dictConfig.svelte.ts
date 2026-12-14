@@ -39,6 +39,8 @@ export type DictConfig = {
   compactPitchAccents: boolean;
   customCSS: string;
   searchTextSize: number;
+  autoSwitchJapaneseIME: boolean;
+  convertRomajiToKana: boolean;
   clipboardMonitor: boolean;
 };
 
@@ -65,6 +67,8 @@ const defaults: DictConfig = {
   compactPitchAccents: true,
   customCSS: "",
   searchTextSize: 22,
+  autoSwitchJapaneseIME: true,
+  convertRomajiToKana: false,
   clipboardMonitor: false,
 };
 

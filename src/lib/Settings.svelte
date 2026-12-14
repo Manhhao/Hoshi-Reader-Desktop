@@ -1206,13 +1206,29 @@
           {/if}
         </SettingsSection>
 
-        <SettingsSection title="Search Text">
+        <SettingsSection title="Dictionary Search">
           <SettingStepper
-            label="Text Size"
+            label="Search Text Font Size"
             bind:value={dictConfig.searchTextSize}
             min={12}
             max={48}
             onchange={saveDictConfig}
+          />
+          <SettingToggle
+            label="Automatically Switch to Japanese IME"
+            bind:checked={dictConfig.autoSwitchJapaneseIME}
+            onchange={() => {
+              if (dictConfig.autoSwitchJapaneseIME) dictConfig.convertRomajiToKana = false;
+              saveDictConfig();
+            }}
+          />
+          <SettingToggle
+            label="Convert Romaji to Kana"
+            bind:checked={dictConfig.convertRomajiToKana}
+            onchange={() => {
+              if (dictConfig.convertRomajiToKana) dictConfig.autoSwitchJapaneseIME = false;
+              saveDictConfig();
+            }}
           />
         </SettingsSection>
 

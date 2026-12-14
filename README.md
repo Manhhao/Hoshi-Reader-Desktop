@@ -92,7 +92,7 @@ Please open an issue [here](https://github.com/Manhhao/Hoshi-Reader-Desktop/issu
 | Name | Description | License |
 | :--- | :--- | :--- |
 | [Ankiconnect Android](https://github.com/KamWithK/AnkiconnectAndroid) | Implementation for local audio database | GPL-3.0 |
-| [Yomitan](https://github.com/yomidevs/yomitan) | Various code from pop-up dictionary | GPL-3.0 |
+| [Yomitan](https://github.com/yomidevs/yomitan) | Pop-up dictionary code and adapted [romaji conversion](https://github.com/yomidevs/yomitan/blob/dec411cbe08edb82547885aa4f511611006df734/ext/js/language/ja/japanese-wanakana.js) with [Mozc-based mappings](https://github.com/yomidevs/yomitan/blob/dec411cbe08edb82547885aa4f511611006df734/ext/js/language/ja/japanese-kana-romaji-dicts.js), © 2024–2026 Yomitan Authors | GPL-3.0-or-later |
 | [@i_am_onizame](https://x.com/i_am_onizame/status/2074108413546807451) | Artwork | |
 
 ## License

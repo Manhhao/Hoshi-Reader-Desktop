@@ -5,6 +5,7 @@
   import PageHeader from "./PageHeader.svelte";
   import { dictConfig, frequencySortDictionary, saveDictConfig } from "./dictConfig.svelte";
   import { hotkeyConfig, keyboardHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
+  import { convertToKana, convertToKanaIME } from "./kana";
   import { readerConfig } from "./readerConfig.svelte";
   import { calculatePopupLayout, type PopupPlacement } from "./popupLayout";
   import { cursorExitHider } from "./popupHover";
@@ -241,12 +242,26 @@
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
-        bind:value={query}
-        onfocus={() => invoke("set_japanese_ime", { enable: true })}
-        onblur={() => invoke("set_japanese_ime", { enable: false })}
+        value={query}
+        oninput={(e) => {
+          const input = e.currentTarget;
+          if (dictConfig.convertRomajiToKana && e instanceof InputEvent && !e.isComposing) {
+            const { kanaString, newSelectionStart } = convertToKanaIME(input.value, input.selectionStart!);
+            input.value = kanaString;
+            input.setSelectionRange(newSelectionStart, newSelectionStart);
+          }
+          query = input.value;
+        }}
+        onfocus={() => {
+          if (dictConfig.autoSwitchJapaneseIME) invoke("set_japanese_ime", { enable: true });
+        }}
+        onblur={() => {
+          if (dictConfig.autoSwitchJapaneseIME) invoke("set_japanese_ime", { enable: false });
+        }}
         onkeydown={(e) => {
           if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
           e.preventDefault();
+          if (dictConfig.convertRomajiToKana) query = convertToKana(query);
           e.currentTarget.blur();
           runLookup();
         }}
