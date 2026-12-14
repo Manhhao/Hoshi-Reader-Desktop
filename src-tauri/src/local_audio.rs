@@ -104,7 +104,7 @@ fn lookup(app: &AppHandle, url: &str) -> Option<Vec<u8>> {
                 ELSE 2
             END AS rank FROM entries
             WHERE (expression = ? OR reading = ?) AND {AUDIO_FILE_FILTER}
-            ORDER BY rank, {sort_order}, reading;"
+            ORDER BY rank, {sort_order}, reading IS NULL, reading;"
         );
         params = vec![
             term.as_str(),
