@@ -269,7 +269,7 @@
       `&cs=${readerConfig.characterSpacing}&ps=${readerConfig.paragraphSpacing}` +
       `&fm=${readerConfig.furiganaMode}&bi=${readerConfig.blurImages ? 1 : 0}` +
       `&pm=${readerConfig.paragraphMode ? 1 : 0}&spp=${readerConfig.maxSentencesPerPage}&sd=${readerConfig.splitDialogue ? 1 : 0}&ct=${readerConfig.paragraphCenterText ? 1 : 0}` +
-      `&font=${encodeURIComponent(readerConfig.selectedFont)}` +
+      `&font=${encodeURIComponent(readerConfig.selectedFont)}&fw=${readerConfig.fontWeights[readerConfig.selectedFont] ?? ""}` +
       `&ffile=${encodeURIComponent(readerConfig.selectedFontFile)}&sp=${spread ? spreadGap : 0}`
     );
   }

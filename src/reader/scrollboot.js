@@ -11,6 +11,7 @@
     const proxied = vertical && !wheelDisabled && navigator.userAgent.includes('Windows');
     const fontName = params.get('font');
     const fontFile = params.get('ffile');
+    const fontWeight = Number(params.get('fw'));
     const textColor = params.get('tc');
     const sasayakiTextColor = params.get('stc');
     const sasayakiBackgroundColor = params.get('sbc');
@@ -188,6 +189,7 @@
             body, hoshi-body {
                 -webkit-text-size-adjust: none !important;
                 font-family: ${fontFamily} !important;
+                ${fontWeight ? `font-weight: ${fontWeight} !important;` : ''}
                 ${gridCss}
                 ${textSpacingCss}
                 ${fontSizeCss}
@@ -291,6 +293,7 @@
         fontStyle.textContent = `
             @font-face {
                 font-family: "${fontName}";
+                ${fontWeight ? 'font-weight: 1 1000;' : ''}
                 src: url("/__hoshi/Fonts/${encodeURIComponent(fontFile)}");
             }
         `;

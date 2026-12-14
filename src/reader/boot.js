@@ -30,6 +30,7 @@
   input.clickAdvance = paragraphMode && params.get("ca") === "1";
   const fontName = params.get("font");
   const fontFile = params.get("ffile");
+  const fontWeight = Number(params.get("fw"));
   const sasayakiTextColor = params.get("stc");
   const sasayakiBackgroundColor = params.get("sbc");
   if (sasayakiTextColor) {
@@ -67,7 +68,7 @@
 
   if (fontName && fontFile) {
     const fontStyle = document.createElement("style");
-    fontStyle.textContent = `@font-face { font-family: "${fontName}"; src: url("/__hoshi/Fonts/${encodeURIComponent(fontFile)}"); }`;
+    fontStyle.textContent = `@font-face { font-family: "${fontName}"; ${fontWeight ? "font-weight: 1 1000;" : ""} src: url("/__hoshi/Fonts/${encodeURIComponent(fontFile)}"); }`;
     document.head.appendChild(fontStyle);
   }
 
@@ -127,6 +128,7 @@
         column-fill: auto !important;
         -webkit-text-size-adjust: none !important;
         font-family: ${fontName ? `"${fontName}", ` : ""}"Hiragino Mincho ProN", "Yu Mincho", serif !important;
+        ${fontWeight ? `font-weight: ${fontWeight} !important;` : ""}
         ${justify ? "" : "text-align: start !important; hanging-punctuation: allow-end !important; line-break: strict !important;"}
         ${advanced ? `line-height: ${lineHeight} !important; letter-spacing: ${charSpacing / 100}em !important;` : ""}
         padding: ${paddingY / 2}vh ${side} !important;

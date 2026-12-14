@@ -49,6 +49,17 @@
 
   refreshFonts();
 
+  const fontWeights = $derived(invoke<Record<string, string>>("font_weights", {
+    name: readerConfig.selectedFont,
+    fileName: readerConfig.selectedFontFile,
+  }));
+
+  function regularWeight(weights: number[]) {
+    return weights.find((weight) => weight >= 400 && weight <= 500)
+      ?? weights.findLast((weight) => weight < 400)
+      ?? weights[0];
+  }
+
   function pickFont(name: string) {
     if (readerConfig.selectedFont === name) return;
     readerConfig.selectedFont = name;
@@ -231,6 +242,25 @@
       </button>
     </div>
   </SettingRow>
+  {#await fontWeights then faces}
+    {@const weights = Object.keys(faces).map(Number)}
+    {#if weights.length > 1}
+      <SettingRow label="Weight" {compact}>
+        <select
+          class="select select-sm w-36"
+          value={readerConfig.fontWeights[readerConfig.selectedFont] ?? regularWeight(weights)}
+          onchange={(e) => {
+            readerConfig.fontWeights[readerConfig.selectedFont] = Number(e.currentTarget.value);
+            save(onReload);
+          }}
+        >
+          {#each weights as weight (weight)}
+            <option value={weight}>{faces[weight]}</option>
+          {/each}
+        </select>
+      </SettingRow>
+    {/if}
+  {/await}
   <SettingStepper
     label="Font Size"
     {compact}

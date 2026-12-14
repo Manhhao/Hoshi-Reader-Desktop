@@ -61,7 +61,7 @@ window.hoshiReader = {
     async awaitFonts() {
         const style = window.getComputedStyle(document.body);
         try {
-            await document.fonts.load(`${style.fontSize} ${style.fontFamily}`, 'あ');
+            await document.fonts.load(`${style.fontWeight} ${style.fontSize} ${style.fontFamily}`, 'あ');
         } catch {}
         await document.fonts.ready;
     },

@@ -181,6 +181,7 @@ pub fn run() {
             dict::delete_dictionary,
             dict::reorder_dictionaries,
             fonts::list_fonts,
+            fonts::font_weights,
             fonts::import_fonts,
             fonts::download_stroke_order_font,
             fonts::delete_font,

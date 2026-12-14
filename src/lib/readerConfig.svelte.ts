@@ -22,6 +22,7 @@ export type ReaderConfig = {
   theme: ThemeName;
   selectedFont: string;
   selectedFontFile: string;
+  fontWeights: Record<string, number>;
   systemLightSepia: boolean;
   sepiaInvertInDark: boolean;
   customThemes: CustomTheme[];
@@ -71,6 +72,7 @@ const defaults: ReaderConfig = {
   theme: "System",
   selectedFont: defaultFonts[0],
   selectedFontFile: "",
+  fontWeights: {},
   systemLightSepia: false,
   sepiaInvertInDark: false,
   customThemes: [{
