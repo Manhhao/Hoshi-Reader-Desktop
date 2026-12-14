@@ -1621,12 +1621,44 @@ async function mineEntryAtIndex(entryIndex, slotIndex) {
     if (generation === renderGeneration) { await checkDuplicates(entryIndex); }
 }
 
+let navigationIndex = null;
+
+function focusEntry() {
+    const container = document.getElementById('entries-container');
+    const entry = container.querySelector(`.entry[data-entry-index="${navigationIndex}"]`);
+    if (!entry) return;
+    const top = entry.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+    container.scrollTo({ top: navigationIndex === 0 ? 0 : top, behavior: 'smooth' });
+}
+
+function moveEntry(direction) {
+    if (!window.entryCount || document.querySelector('.overlay')?.style.display === 'block') return;
+    const container = document.getElementById('entries-container');
+    let index = navigationIndex;
+    if (index === null) {
+        const top = container.getBoundingClientRect().top;
+        const entries = container.querySelectorAll('.entry[data-entry-index]');
+        const first = Array.from(entries).find(entry => entry.getBoundingClientRect().bottom > top + 1);
+        index = Number(first?.dataset.entryIndex ?? 0);
+    }
+    const target = Math.max(0, Math.min(window.entryCount - 1, index + direction));
+    if (target === navigationIndex) return;
+    navigationIndex = target;
+    focusEntry();
+}
+
+document.addEventListener('pointerdown', () => navigationIndex = null);
+
 let hoveredEntry = null;
 document.addEventListener('mouseover', e => {
     hoveredEntry = e.target.closest?.('.entry') ?? hoveredEntry;
 });
 
 function runEntryAction(action, slotIndex) {
+    if (action === 'previous' || action === 'next') {
+        moveEntry(action === 'previous' ? -1 : 1);
+        return;
+    }
     const entryIndex = hoveredEntry?.isConnected ? Number(hoveredEntry.dataset.entryIndex) : 0;
     if (action === 'audio') { playEntryAudio(entryIndex); return; }
     const slot = getButtonSlot('mine', entryIndex, slotIndex);
@@ -1877,6 +1909,7 @@ function buildKanjiEntry(data) {
 function redirectKanji(data) {
     backStack.push(snapshot());
     forwardStack.length = 0;
+    navigationIndex = null;
     window.lookupEntries = undefined;
     window.entryCount = 0;
     audioUrls = {};
@@ -1901,6 +1934,7 @@ function snapshot() {
     return {
         nodes: [...container.childNodes],
         scrollTop: container.scrollTop,
+        navigationIndex,
         lookupEntries: window.lookupEntries,
         entryCount: window.entryCount,
     };
@@ -1908,6 +1942,7 @@ function snapshot() {
 
 function restore(s) {
     const container = document.getElementById('entries-container');
+    navigationIndex = s.navigationIndex;
     container.replaceChildren(...s.nodes);
     window.lookupEntries = s.lookupEntries;
     window.entryCount = s.entryCount;
@@ -1987,6 +2022,7 @@ let renderGeneration = 0;
 let renderPause = null;
 
 window.renderPopup = function() {
+    navigationIndex = null;
     const container = document.getElementById('entries-container');
     const generation = ++renderGeneration;
     parent.postMessage({ hoshi: 'dupecheck-reset' }, '*');
@@ -2069,6 +2105,11 @@ window.renderPopup = function() {
                 }
             }
             observeMasonry(glossarySections);
+            if (navigationIndex === idx) {
+                requestAnimationFrame(() => {
+                    if (generation === renderGeneration && navigationIndex === idx) focusEntry();
+                });
+            }
         }
 
         container.querySelectorAll('.glossary-content ruby').forEach(ruby => {

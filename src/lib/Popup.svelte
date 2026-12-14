@@ -12,7 +12,7 @@
     SelectionRect,
   } from "./types";
   import type { DictConfig } from "./dictConfig.svelte";
-  import type { ClickLookup } from "./hotkeyConfig.svelte";
+  import { hotkeyConfig, type ClickLookup } from "./hotkeyConfig.svelte";
   import type { PopupPlacement } from "./popupLayout";
   import { schemeUrl } from "./scheme";
   import { chromeTheme } from "./theme.svelte";
@@ -73,7 +73,7 @@
       onResume: () => void;
     } | null;
     readerHotkeys?: string[];
-    onReaderHotkey?: (key: string) => void;
+    onReaderHotkey?: (key: string, repeat: boolean) => void;
     onRedirect: (query: string) => Promise<LookupResponse>;
     onKanjiRedirect: (character: string) => Promise<KanjiResponse | null>;
     onPress: () => void;
@@ -98,7 +98,7 @@
     iframeEl?.contentWindow?.postMessage(msg, "*");
   }
 
-  export function entryAction(action: "mine" | "audio", slotIndex = 0) {
+  export function entryAction(action: "mine" | "audio" | "previous" | "next", slotIndex = 0) {
     send({ hoshi: "entry-action", action, slotIndex });
   }
 
@@ -111,6 +111,7 @@
       scanDelay,
       clickLookup,
       readerHotkeys: [...readerHotkeys],
+      entryScrollModifier: hotkeyConfig.entryScrollModifier,
       fonts: fonts.map((font) => ({
         name: font.name,
         url: schemeUrl("book", `__hoshi/Fonts/${encodeURIComponent(font.fileName)}`),
@@ -144,7 +145,7 @@
     const m = e.data;
     switch (m?.hoshi) {
       case "reader-hotkey":
-        onReaderHotkey?.(m.key);
+        onReaderHotkey?.(m.key, m.repeat);
         break;
       case "popup-ready":
         channelReady = true;

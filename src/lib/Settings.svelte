@@ -59,12 +59,12 @@
   import {
     hotkeyConfig,
     hotkeyLabel,
+    keyboardHotkey,
     mouseButtonTokens,
     clickLookupTokens,
     normalizeHotkey,
     readerHotkeys,
     saveHotkeyConfig,
-    type HotkeyConfig,
   } from "./hotkeyConfig.svelte";
   import { Sortable } from "./sortable.svelte";
   import { sasayakiConfig, saveSasayakiConfig } from "./sasayakiConfig.svelte";
@@ -224,10 +224,11 @@
     await refreshSyncStatus();
   }
 
-  let bindingKey = $state<Exclude<keyof HotkeyConfig, "clickLookup" | "hidePopupOnCursorExit" | "hidePopupOnCursorExitDelay" | "disableReaderWheel" | "reversePageVertical" | "scanDelay" | "pageClickZone"> | null>(null);
+  type BindingKey = "scanModifier" | "entryScrollModifier" | (typeof readerHotkeys)[number]["key"];
+  let bindingKey = $state<BindingKey | null>(null);
   let bindingError = $state("");
 
-  function startBinding(key: Exclude<keyof HotkeyConfig, "clickLookup" | "hidePopupOnCursorExit" | "hidePopupOnCursorExitDelay" | "disableReaderWheel" | "reversePageVertical" | "scanDelay" | "pageClickZone">, button: HTMLButtonElement) {
+  function startBinding(key: BindingKey, button: HTMLButtonElement) {
     button.focus();
     bindingKey = key;
     bindingError = "";
@@ -238,16 +239,31 @@
     e.preventDefault();
     e.stopPropagation();
     if (e.repeat || e.isComposing) return;
-    if (bindingKey !== "scanModifier" && (e.ctrlKey || e.altKey || e.metaKey || ["Shift", "Control", "Alt", "Meta"].includes(e.key))) {
+    const navigation = bindingKey === "previousEntry" || bindingKey === "nextEntry";
+    const modifier = ["Shift", "Control", "Alt", "Meta"].includes(e.key);
+    if (navigation && modifier) return;
+    if (bindingKey === "entryScrollModifier" && !modifier && e.key !== "Escape") {
+      bindingError = "Press a modifier key.";
+      return;
+    }
+    if (!navigation && bindingKey !== "scanModifier" && bindingKey !== "entryScrollModifier" && (e.ctrlKey || e.altKey || e.metaKey || modifier)) {
       bindingError = "Modifier keys are not allowed for this action.";
       return;
     }
-    const key = e.key === "Escape" ? "" : normalizeHotkey(e.key);
+    const key = e.key === "Escape" ? "" : navigation ? keyboardHotkey(e) : normalizeHotkey(e.key);
+    if (navigation && (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
+      bindingError = "Reserved for search.";
+      return;
+    }
     if (key === "F11") {
       bindingError = "Reserved for fullscreen.";
       return;
     }
-    const conflict = [{ key: "scanModifier" as const, label: "Scan Modifier" }, ...readerHotkeys]
+    const conflict = [
+      { key: "scanModifier" as const, label: "Scan Modifier" },
+      { key: "entryScrollModifier" as const, label: "Entry Scroll Modifier" },
+      ...readerHotkeys,
+    ]
       .find((binding) => key && binding.key !== bindingKey && hotkeyConfig[binding.key] === key);
     if (conflict) {
       bindingError = `Already used by ${conflict.label}.`;
@@ -260,7 +276,7 @@
   }
 
   function onBindMouse(e: MouseEvent) {
-    if (!bindingKey || e.button === 0) return;
+    if (!bindingKey || bindingKey === "entryScrollModifier" || e.button === 0) return;
     const key = mouseButtonTokens[e.button];
     if (!key) return;
     e.preventDefault();
@@ -1679,6 +1695,17 @@
                   {bindingKey === binding.key ? "…" : hotkeyLabel(hotkeyConfig[binding.key])}
                 </button>
               </SettingRow>
+              {#if binding.key === "nextEntry"}
+                <SettingRow label="Entry Scroll Modifier">
+                  <button
+                    class="btn btn-sm min-w-24 {bindingKey === 'entryScrollModifier' ? 'btn-active' : ''}"
+                    onclick={(e) => startBinding("entryScrollModifier", e.currentTarget)}
+                    onblur={() => (bindingKey = null)}
+                  >
+                    {bindingKey === "entryScrollModifier" ? "…" : hotkeyLabel(hotkeyConfig.entryScrollModifier)}
+                  </button>
+                </SettingRow>
+              {/if}
             {/each}
             {#if section === "Reader"}
               <SettingSlider

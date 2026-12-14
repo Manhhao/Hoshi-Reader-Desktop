@@ -1,4 +1,5 @@
 import { persisted } from "./persisted.svelte";
+import { isMac } from "./platform";
 
 export type ClickLookup = "off" | "left" | "right" | "middle" | "back" | "forward";
 
@@ -16,6 +17,9 @@ export type HotkeyConfig = {
   toggleTracking: string;
   manualBookmark: string;
   exitReader: string;
+  entryScrollModifier: string;
+  previousEntry: string;
+  nextEntry: string;
   mineEntry1: string;
   mineEntry2: string;
   mineEntry3: string;
@@ -40,6 +44,9 @@ const defaults: HotkeyConfig = {
   toggleTracking: "p",
   manualBookmark: "t",
   exitReader: "",
+  entryScrollModifier: "Alt",
+  previousEntry: "Alt+ArrowUp",
+  nextEntry: "Alt+ArrowDown",
   mineEntry1: "",
   mineEntry2: "",
   mineEntry3: "",
@@ -60,6 +67,8 @@ export const readerHotkeys = [
   { key: "manualBookmark", label: "Manual Bookmark", section: "Reader" },
   { key: "previousPage", label: "Previous Page", section: "Reader" },
   { key: "nextPage", label: "Next Page", section: "Reader" },
+  { key: "previousEntry", label: "Previous Entry", section: "Popup" },
+  { key: "nextEntry", label: "Next Entry", section: "Popup" },
   { key: "mineEntry1", label: "Mine Format 1", section: "Popup" },
   { key: "mineEntry2", label: "Mine Format 2", section: "Popup" },
   { key: "mineEntry3", label: "Mine Format 3", section: "Popup" },
@@ -102,7 +111,21 @@ export function normalizeHotkey(key: string): string {
   return key.length === 1 ? key.toLowerCase() : key;
 }
 
+export function keyboardHotkey(e: KeyboardEvent, bindings?: readonly string[]): string {
+  const key = normalizeHotkey(e.key);
+  const chord = (e.ctrlKey ? "Control+" : "") + (e.altKey ? "Alt+" : "") + (e.metaKey ? "Meta+" : "") + (e.shiftKey ? "Shift+" : "") + key;
+  return bindings && !e.ctrlKey && !e.altKey && !e.metaKey && !bindings.includes(chord) ? key : chord;
+}
+
 export function hotkeyLabel(key: string): string {
+  if (key.length > 1 && key.includes("+")) {
+    const split = key.indexOf("+");
+    return hotkeyLabel(key.slice(0, split)) + " + " + hotkeyLabel(key.slice(split + 1));
+  }
+  if (key === "Alt" && isMac) return "Option";
+  if (key === "Meta") return isMac ? "Command" : "Windows";
+  if (key === "ArrowUp") return "↑";
+  if (key === "ArrowDown") return "↓";
   if (key === "") return "None";
   if (key === "Control") return "Ctrl";
   if (key === " ") return "Space";

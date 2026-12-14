@@ -334,11 +334,13 @@
         window.popupScanDelay = popup.scanDelay;
         window.popupClickLookup = popup.clickLookup;
         readerHotkeys = popup.readerHotkeys;
+        entryScrollModifier = popup.entryScrollModifier;
         refreshNav();
       }
 
       let scanKeyHeld = false;
       let readerHotkeys = [];
+      let entryScrollModifier = "";
 
       function isScanKey(key) {
         const mod = window.popupScanModifier ?? "Shift";
@@ -560,12 +562,14 @@
           parent.postMessage({ hoshi: "popup-close" }, "*");
           return;
         }
-        if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.target.closest("input, textarea, select, [contenteditable]")) return;
-        const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        if (e.defaultPrevented || e.isComposing || e.target.closest("input, textarea, select, [contenteditable]")) return;
+        const base = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        const chord = (e.ctrlKey ? "Control+" : "") + (e.altKey ? "Alt+" : "") + (e.metaKey ? "Meta+" : "") + (e.shiftKey ? "Shift+" : "") + base;
+        const key = !e.ctrlKey && !e.altKey && !e.metaKey && !readerHotkeys.includes(chord) ? base : chord;
         const control = e.target.closest("button, a, [role='button'], summary");
         if (!readerHotkeys.includes(key) || (control && [" ", "Enter", "Tab"].includes(e.key))) return;
         e.preventDefault();
-        if (!e.repeat) parent.postMessage({ hoshi: "reader-hotkey", key }, "*");
+        parent.postMessage({ hoshi: "reader-hotkey", key, repeat: e.repeat }, "*");
       });
       document.addEventListener(
         "keyup",
@@ -614,13 +618,28 @@
         if (isScanButton(e) || e.button === 3 || e.button === 4 || (e.button === 1 && window.popupClickLookup === "middle")) e.preventDefault();
       });
 
+      let lastEntryWheel = 0;
+      let entryWheelDirection = 0;
       let swipeDeltaX = 0;
       let swipeIdleTimer = 0;
       let swipeLocked = false;
       document.addEventListener(
         "wheel",
         (e) => {
-          if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+          if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) {
+            if (!e.deltaY || !e.target.closest?.("#entries-container")) return;
+            if (!entryScrollModifier || !e.getModifierState(entryScrollModifier) || !window.entryCount) {
+              navigationIndex = null;
+              return;
+            }
+            e.preventDefault();
+            const direction = Math.sign(e.deltaY);
+            const momentum = e.deltaMode === 0 && direction === entryWheelDirection && e.timeStamp - lastEntryWheel < 80;
+            lastEntryWheel = e.timeStamp;
+            entryWheelDirection = direction;
+            if (!momentum) moveEntry(direction);
+            return;
+          }
           clearTimeout(swipeIdleTimer);
           swipeIdleTimer = setTimeout(() => {
             swipeDeltaX = 0;
@@ -635,7 +654,7 @@
           if (back) goBack();
           else goForward();
         },
-        { passive: true, capture: true },
+        { passive: false, capture: true },
       );
       document.addEventListener("contextmenu", (e) => e.preventDefault());
 

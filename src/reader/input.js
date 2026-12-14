@@ -351,11 +351,9 @@ window.hoshiInput = (function () {
             post({ hoshi: 'escape' });
             return;
         }
-        if (e.ctrlKey || e.altKey || e.metaKey) {
-            return;
-        }
-
-        const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        const base = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        const chord = (e.ctrlKey ? 'Control+' : '') + (e.altKey ? 'Alt+' : '') + (e.metaKey ? 'Meta+' : '') + (e.shiftKey ? 'Shift+' : '') + base;
+        const key = !e.ctrlKey && !e.altKey && !e.metaKey && !input.readerHotkeys.includes(chord) ? base : chord;
         const control = e.target.closest('button, a, [role="button"], summary');
         const activatesControl = control && [' ', 'Enter', 'Tab'].includes(e.key);
         if (input.readerHotkeys.includes(key) && !activatesControl) {

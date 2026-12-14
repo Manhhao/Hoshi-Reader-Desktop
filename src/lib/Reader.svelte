@@ -56,7 +56,7 @@
   import { SasayakiPlayer } from "./sasayakiPlayer.svelte";
   import MatchDialog from "./MatchDialog.svelte";
   import { dictConfig, frequencySortDictionary } from "./dictConfig.svelte";
-  import { hotkeyConfig, normalizeHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
+  import { hotkeyConfig, keyboardHotkey, readerHotkeys } from "./hotkeyConfig.svelte";
   import { statsConfig } from "./statsConfig.svelte";
   import { syncConfig } from "./syncConfig.svelte";
   import { StatsTracker } from "./statsTracker.svelte";
@@ -1444,7 +1444,12 @@
       postTurn(dir);
       return;
     }
-    if (repeat || !readerShortcutKeys.includes(key)) return;
+    if (!readerShortcutKeys.includes(key)) return;
+    if (key === hotkeyConfig.previousEntry || key === hotkeyConfig.nextEntry) {
+      popupViews[popups.length - 1]?.entryAction(key === hotkeyConfig.previousEntry ? "previous" : "next");
+      return;
+    }
+    if (repeat) return;
     if (key === "F11") toggleFullscreen();
     else if (key === hotkeyConfig.toggleTracking) toggleTracking();
     else if (key === hotkeyConfig.manualBookmark) postToFrame({ hoshi: "bookmark-mode" });
@@ -1704,8 +1709,8 @@
       }
       return;
     }
-    if (!e.defaultPrevented && !e.isComposing && !e.ctrlKey && !e.altKey && !e.metaKey && !document.querySelector("dialog[open]")) {
-      const key = normalizeHotkey(e.key);
+    if (!e.defaultPrevented && !e.isComposing && !document.querySelector("dialog[open]")) {
+      const key = keyboardHotkey(e, frameHotkeys);
       const control = (e.target as HTMLElement).closest("button, a, [role='button'], summary");
       const page = pageDirection(key) && !(e.target as HTMLElement).closest("aside");
       if ((page || readerShortcutKeys.includes(key)) && !(control && [" ", "Enter", "Tab"].includes(e.key))) {
