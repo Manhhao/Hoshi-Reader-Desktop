@@ -408,9 +408,10 @@
     connectingHachidori = false;
   }
 
-  function changeUseHachidori() {
+  async function changeUseHachidori() {
     saveDictConfig();
-    setHachidori();
+    await setHachidori();
+    if (ankiReachable) await refreshAnkiData();
   }
 
   async function connectHachidori() {
@@ -671,8 +672,11 @@
   }
 
   let selectedFormatId = $state<string | null>(null);
+  const cardFormats = $derived(
+    (dictConfig.useHachidori ? anki?.hachidoriCardFormats : anki?.cardFormats) ?? [],
+  );
   const activeFormat = $derived(
-    anki?.cardFormats.find((f) => f.id === selectedFormatId) ?? anki?.cardFormats[0] ?? null,
+    cardFormats.find((f) => f.id === selectedFormatId) ?? cardFormats[0] ?? null,
   );
 
   const duplicateBehaviorLabels = {
@@ -699,9 +703,9 @@
   async function addCardFormat() {
     if (!anki) return;
     const id = crypto.randomUUID();
-    anki.cardFormats.push({
+    cardFormats.push({
       id,
-      name: `Format ${anki.cardFormats.length + 1}`,
+      name: `Format ${cardFormats.length + 1}`,
       selectedDeck:
         anki.availableDecks.find((d) => d.toLowerCase() !== "default") ??
         anki.availableDecks[0] ??
@@ -720,7 +724,9 @@
     if (!anki) return;
     const name = format.name ? `"${format.name}"` : "this card format";
     if (!(await ask(`Delete ${name}?`, { kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" }))) return;
-    anki.cardFormats = anki.cardFormats.filter((f) => f.id !== format.id);
+    const index = cardFormats.findIndex((f) => f.id === format.id);
+    if (index < 0) return;
+    cardFormats.splice(index, 1);
     if (selectedFormatId === format.id) selectedFormatId = null;
     saveAnki();
   }
@@ -768,7 +774,11 @@
   async function setDictionaryCategory(dict: DictionaryInfo, category: DictionaryCategory) {
     if (dict.category === category) return;
     dict.category = category;
-    await invoke("set_dictionary_category", { fileName: dict.fileName, category });
+    await invoke("set_dictionary_category", {
+      fileName: dict.fileName,
+      title: dict.title,
+      category,
+    });
   }
 
   let collapsedDialog = $state<HTMLDialogElement | null>(null);
@@ -1817,7 +1827,7 @@
                   <button
                     class="btn btn-outline btn-sm"
                     onclick={addCardFormat}
-                    disabled={anki.cardFormats.length >= maxFormats}
+                    disabled={cardFormats.length >= maxFormats}
                   >
                     <Plus class="size-4" />
                     Add Format
@@ -1825,7 +1835,7 @@
                 </div>
 
                 <div class="tabs tabs-border">
-                  {#each anki.cardFormats as format (format.id)}
+                  {#each cardFormats as format (format.id)}
                     <button
                       class="tab {activeFormat?.id === format.id ? 'tab-active text-primary' : ''}"
                       onclick={() => (selectedFormatId = format.id)}
@@ -1848,7 +1858,7 @@
                     <button
                       class="btn btn-ghost btn-square text-base-content/60 hover:text-error"
                       onclick={() => deleteCardFormat(format)}
-                      disabled={anki.cardFormats.length <= 1}
+                      disabled={cardFormats.length <= 1}
                     >
                       <Trash2 class="size-4" />
                     </button>
@@ -2172,7 +2182,7 @@
     <div class="modal-box">
       <h3 class="mb-4 text-base font-semibold">Categorize Dictionaries</h3>
       <ul class="list rounded-box border border-base-300">
-        {#each dictionaries.term as dict (dict.fileName)}
+        {#each shownDictionaries.term as dict (dict.fileName)}
           <li class="list-row">
             <span class="list-col-grow truncate text-sm text-base-content/60">{dict.title}</span>
             <div class="list-col-wrap join w-full">

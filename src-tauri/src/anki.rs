@@ -12,6 +12,7 @@ use sha1::{Digest, Sha1};
 use tauri::{AppHandle, Manager, State};
 
 use crate::dict;
+use crate::hachidori::Hachidori;
 use crate::library;
 use crate::local_audio;
 use crate::sasayaki;
@@ -105,6 +106,7 @@ pub struct AnkiConfig {
     pub disable_show_notes: bool,
     pub compact_glossaries: bool,
     pub card_formats: Vec<AnkiCardFormat>,
+    pub hachidori_card_formats: Vec<AnkiCardFormat>,
     pub available_decks: Vec<String>,
     pub available_note_types: Vec<NoteType>,
     pub selected_glossary_fallback: String,
@@ -116,6 +118,16 @@ pub struct AnkiConfig {
     pub audio_volume: f64,
     pub enable_local_audio: bool,
     pub local_audio_path: Option<String>,
+}
+
+impl AnkiConfig {
+    fn formats(&self, app: &AppHandle) -> &[AnkiCardFormat] {
+        if app.state::<Hachidori>().use_hachidori() {
+            &self.hachidori_card_formats
+        } else {
+            &self.card_formats
+        }
+    }
 }
 
 fn default_audio_volume() -> f64 {
@@ -169,9 +181,8 @@ fn first_field<'a>(config: &'a AnkiConfig, format: &AnkiCardFormat) -> Option<&'
     note_type(config, format).and_then(|n| n.fields.first())
 }
 
-fn valid_format_flags(config: &AnkiConfig) -> Vec<bool> {
-    config
-        .card_formats
+fn valid_format_flags(config: &AnkiConfig, formats: &[AnkiCardFormat]) -> Vec<bool> {
+    formats
         .iter()
         .map(|f| {
             first_field(config, f)
@@ -181,9 +192,8 @@ fn valid_format_flags(config: &AnkiConfig) -> Vec<bool> {
         .collect()
 }
 
-fn needs_audio(config: &AnkiConfig) -> bool {
-    config
-        .card_formats
+fn needs_audio(formats: &[AnkiCardFormat]) -> bool {
+    formats
         .iter()
         .any(|f| f.field_mappings.values().any(|v| v == "{audio}"))
 }
@@ -532,24 +542,21 @@ pub struct PopupAnkiConfig {
 #[tauri::command(async)]
 pub fn anki_config(app: AppHandle) -> PopupAnkiConfig {
     let config = load_config(&app);
+    let formats = config.formats(&app);
     PopupAnkiConfig {
         use_anki_connect: true,
         duplicate_behavior: config.duplicate_behavior,
         disable_show_notes: config.disable_show_notes,
         compact_glossaries_anki: config.compact_glossaries,
-        card_format_count: if config.disabled {
-            0
-        } else {
-            config.card_formats.len()
-        },
-        valid_format_flags: valid_format_flags(&config),
-        card_format_icons: config.card_formats.iter().map(|f| f.icon.clone()).collect(),
+        card_format_count: if config.disabled { 0 } else { formats.len() },
+        valid_format_flags: valid_format_flags(&config, formats),
+        card_format_icons: formats.iter().map(|f| f.icon.clone()).collect(),
         excluded_dictionaries: dict::term_dict_categories(&app)
             .into_iter()
             .filter(|(_, c)| *c == dict::DictionaryCategory::Exclude)
             .map(|(title, _)| title)
             .collect(),
-        needs_audio: needs_audio(&config),
+        needs_audio: needs_audio(formats),
         audio_sources: config
             .audio_sources
             .iter()
@@ -654,19 +661,14 @@ fn field_template(note_type: &str) -> Option<Vec<(&'static str, &'static str)>> 
     }
 }
 
-fn autofill_field_mappings(config: &mut AnkiConfig, index: usize) {
-    let format = &mut config.card_formats[index];
+fn autofill_field_mappings(format: &mut AnkiCardFormat, note_types: &[NoteType]) {
     let Some(note_type_name) = format.selected_note_type.as_deref() else {
         return;
     };
     let Some(template) = field_template(note_type_name) else {
         return;
     };
-    let Some(note_type) = config
-        .available_note_types
-        .iter()
-        .find(|n| n.name == note_type_name)
-    else {
+    let Some(note_type) = note_types.iter().find(|n| n.name == note_type_name) else {
         return;
     };
     if note_type
@@ -686,9 +688,14 @@ fn autofill_field_mappings(config: &mut AnkiConfig, index: usize) {
     }
 }
 
-fn update_card_formats(config: &mut AnkiConfig) {
-    if config.card_formats.is_empty() {
-        config.card_formats.push(AnkiCardFormat {
+fn update_card_formats(config: &mut AnkiConfig, hachidori: bool) {
+    let formats = if hachidori {
+        &mut config.hachidori_card_formats
+    } else {
+        &mut config.card_formats
+    };
+    if formats.is_empty() {
+        formats.push(AnkiCardFormat {
             id: uuid::Uuid::new_v4().to_string(),
             name: "Default".to_string(),
             selected_deck: None,
@@ -706,31 +713,36 @@ fn update_card_formats(config: &mut AnkiConfig) {
         .or_else(|| config.available_decks.first())
         .cloned();
     let default_note_type = config.available_note_types.first().map(|n| n.name.clone());
-    for index in 0..config.card_formats.len() {
-        let deck_valid = config.card_formats[index]
+    for format in formats {
+        let deck_valid = format
             .selected_deck
             .as_ref()
             .is_some_and(|d| config.available_decks.contains(d));
         if !deck_valid {
-            config.card_formats[index].selected_deck = default_deck.clone();
+            format.selected_deck = default_deck.clone();
         }
-        let model_valid = config.card_formats[index]
+        let model_valid = format
             .selected_note_type
             .as_ref()
             .is_some_and(|m| config.available_note_types.iter().any(|n| &n.name == m));
         if !model_valid {
-            config.card_formats[index].selected_note_type = default_note_type.clone();
-            config.card_formats[index].field_mappings.clear();
+            format.selected_note_type = default_note_type.clone();
+            format.field_mappings.clear();
         }
-        autofill_field_mappings(config, index);
+        autofill_field_mappings(format, &config.available_note_types);
     }
 }
 
 #[tauri::command]
 pub fn anki_autofill_fields(app: AppHandle, format_id: String) -> AnkiConfig {
     let mut config = load_config(&app);
-    if let Some(index) = config.card_formats.iter().position(|f| f.id == format_id) {
-        autofill_field_mappings(&mut config, index);
+    let formats = if app.state::<Hachidori>().use_hachidori() {
+        &mut config.hachidori_card_formats
+    } else {
+        &mut config.card_formats
+    };
+    if let Some(format) = formats.iter_mut().find(|f| f.id == format_id) {
+        autofill_field_mappings(format, &config.available_note_types);
         save_config(&app, &config);
     }
     config
@@ -761,13 +773,13 @@ async fn fetch_decks_and_note_types(
 
 #[tauri::command]
 pub async fn anki_fetch(app: AppHandle, state: State<'_, AnkiState>) -> Result<AnkiConfig, String> {
-    let mut config = load_config(&app);
-    match fetch_decks_and_note_types(&config).await {
+    match fetch_decks_and_note_types(&load_config(&app)).await {
         Ok((decks, note_types)) => {
+            let mut config = load_config(&app);
             config.available_decks = decks;
             config.available_note_types = note_types;
             state.reachable.store(true, Ordering::Relaxed);
-            update_card_formats(&mut config);
+            update_card_formats(&mut config, app.state::<Hachidori>().use_hachidori());
             save_config(&app, &config);
             Ok(config)
         }
@@ -784,11 +796,12 @@ pub async fn anki_check_duplicates(
     fields: HashMap<String, String>,
 ) -> Result<Vec<bool>, String> {
     let config = load_config(&app);
-    let mut results = vec![false; config.card_formats.len()];
+    let formats = config.formats(&app);
+    let mut results = vec![false; formats.len()];
 
     let mut notes: Vec<Value> = Vec::new();
     let mut indices: Vec<usize> = Vec::new();
-    for (i, format) in config.card_formats.iter().enumerate() {
+    for (i, format) in formats.iter().enumerate() {
         let (Some(deck), Some(model), Some(first)) = (
             format.selected_deck.clone(),
             format.selected_note_type.clone(),
@@ -853,7 +866,7 @@ pub async fn anki_mine(
     slot_index: usize,
 ) -> bool {
     let config = load_config(&app);
-    let Some(format) = config.card_formats.get(slot_index) else {
+    let Some(format) = config.formats(&app).get(slot_index) else {
         return false;
     };
     let (Some(deck), Some(model)) = (
@@ -1087,7 +1100,7 @@ pub async fn anki_mine(
 #[tauri::command]
 pub async fn anki_show_notes(app: AppHandle, fields: HashMap<String, String>, slot_index: usize) {
     let config = load_config(&app);
-    let Some(format) = config.card_formats.get(slot_index) else {
+    let Some(format) = config.formats(&app).get(slot_index) else {
         return;
     };
     let (Some(deck), Some(model), Some(first)) = (

@@ -46,6 +46,17 @@ impl Hachidori {
         self.use_hachidori.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn dictionaries(&self) -> Option<Arc<dict::HachidoriState>> {
+        let link = self.open_link()?;
+        if let Some(state) = link.dictionaries.lock().unwrap().clone() {
+            return Some(state);
+        }
+        let request = json!({ "target": "hoshidicts-worker", "type": "hd_state_read" });
+        let state = Arc::new(self.fetch(request, "state")?);
+        *link.dictionaries.lock().unwrap() = Some(Arc::clone(&state));
+        Some(state)
+    }
+
     pub(crate) fn styles(&self) -> HashMap<String, String> {
         let Some(link) = self.open_link() else {
             return HashMap::new();
@@ -120,6 +131,7 @@ struct Style {
 struct Link {
     writer: Mutex<WebSocket<TcpStream>>,
     replies: Mutex<HashMap<String, Sender<Value>>>,
+    dictionaries: Mutex<Option<Arc<dict::HachidoriState>>>,
     styles: Mutex<Option<HashMap<String, String>>>,
     generation: Mutex<Option<i64>>,
     next_id: AtomicU64,
@@ -153,6 +165,7 @@ impl Link {
         let link = Arc::new(Self {
             writer: Mutex::new(writer),
             replies: Mutex::default(),
+            dictionaries: Mutex::default(),
             styles: Mutex::default(),
             generation: Mutex::default(),
             next_id: AtomicU64::new(0),
@@ -178,6 +191,7 @@ impl Link {
             } else if frame["kind"] == "storage"
                 && frame["changes"].get("dictionaryState").is_some()
             {
+                *self.dictionaries.lock().unwrap() = None;
                 *self.styles.lock().unwrap() = None;
                 app.emit(CHANGED_EVENT, ()).ok();
             } else if frame["kind"] == "bye" {

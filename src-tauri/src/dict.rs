@@ -15,6 +15,7 @@ use crate::hachidori::Hachidori;
 use crate::library::{read_json, write_json};
 
 const DICTIONARIES_DIR: &str = "Dictionaries";
+const HACHIDORI_CATEGORIES_FILE: &str = "categories-hachidori.json";
 const COLLAPSED_FILE: &str = "collapsed.json";
 const HACHIDORI_COLLAPSED_FILE: &str = "collapsed-hachidori.json";
 
@@ -749,7 +750,29 @@ pub fn lookup_kanji(
     })
 }
 
+fn hachidori_categories(app: &AppHandle) -> HashMap<String, DictionaryCategory> {
+    read_json(&dictionaries_dir(app).join(HACHIDORI_CATEGORIES_FILE)).unwrap_or_default()
+}
+
 pub(crate) fn term_dict_categories(app: &AppHandle) -> Vec<(String, DictionaryCategory)> {
+    let hachidori = app.state::<Hachidori>();
+    if hachidori.use_hachidori() {
+        let categories = hachidori_categories(app);
+        let Some(state) = hachidori.dictionaries() else {
+            return Vec::new();
+        };
+        return state
+            .dictionaries
+            .iter()
+            .filter(|dict| dict.term_count > 0)
+            .map(|dict| {
+                (
+                    dict.title.clone(),
+                    categories.get(&dict.title).copied().unwrap_or_default(),
+                )
+            })
+            .collect();
+    }
     let config = load_config(app);
     entries_for(&config, DictionaryType::Term)
         .iter()
@@ -1278,14 +1301,17 @@ struct HachidoriDictionary {
 }
 
 #[derive(Deserialize)]
-struct HachidoriState {
+pub(crate) struct HachidoriState {
     dictionaries: Vec<HachidoriDictionary>,
 }
 
 #[tauri::command(async)]
-pub fn list_hachidori_dictionaries(hachidori: State<Hachidori>) -> Option<DictionaryLists> {
-    let request = json!({ "target": "hoshidicts-worker", "type": "hd_state_read" });
-    let state: HachidoriState = hachidori.fetch(request, "state")?;
+pub fn list_hachidori_dictionaries(
+    app: AppHandle,
+    hachidori: State<Hachidori>,
+) -> Option<DictionaryLists> {
+    let state = hachidori.dictionaries()?;
+    let categories = hachidori_categories(&app);
 
     let list = |count: fn(&HachidoriDictionary) -> u64| {
         state
@@ -1299,7 +1325,10 @@ pub fn list_hachidori_dictionaries(hachidori: State<Hachidori>) -> Option<Dictio
                 file_name: dictionary.id.clone(),
                 is_enabled: dictionary.enabled,
                 order: order as i64,
-                category: DictionaryCategory::None,
+                category: categories
+                    .get(&dictionary.title)
+                    .copied()
+                    .unwrap_or_default(),
                 is_updatable: false,
             })
             .collect()
@@ -1332,7 +1361,23 @@ pub fn reorder_dictionaries(
 }
 
 #[tauri::command]
-pub fn set_dictionary_category(app: AppHandle, file_name: String, category: DictionaryCategory) {
+pub fn set_dictionary_category(
+    app: AppHandle,
+    file_name: String,
+    title: String,
+    category: DictionaryCategory,
+) -> Result<(), String> {
+    if app.state::<Hachidori>().use_hachidori() {
+        let mut categories = hachidori_categories(&app);
+        if category == DictionaryCategory::None {
+            categories.remove(&title);
+        } else {
+            categories.insert(title, category);
+        }
+        let root = dictionaries_dir(&app);
+        fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        return write_json(&root.join(HACHIDORI_CATEGORIES_FILE), &categories);
+    }
     let mut config = load_config(&app);
     if let Some(entry) = config
         .term_dictionaries
@@ -1341,7 +1386,7 @@ pub fn set_dictionary_category(app: AppHandle, file_name: String, category: Dict
     {
         entry.category = category;
     }
-    save_config(&app, &config).unwrap();
+    save_config(&app, &config)
 }
 
 #[tauri::command]
