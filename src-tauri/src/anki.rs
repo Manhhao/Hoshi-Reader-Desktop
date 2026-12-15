@@ -290,6 +290,10 @@ pub struct MiningContext {
     #[serde(default)]
     pub sasayaki_cue: Option<String>,
     #[serde(default)]
+    pub sasayaki_cue_text: Option<String>,
+    #[serde(default)]
+    pub sasayaki_cue_offset: Option<usize>,
+    #[serde(default)]
     pub sasayaki_audio_format: SasayakiAudioFormat,
 }
 
@@ -353,6 +357,23 @@ fn cloze_parts(sentence: &str, matched: &str, offset: Option<i64>) -> (String, S
     }
 }
 
+fn cue_cloze_parts(
+    context: &MiningContext,
+    cue_text: Option<&str>,
+    matched: &str,
+) -> (String, String, String) {
+    match cue_text {
+        Some(sentence) => {
+            let offset = context
+                .sasayaki_cue_offset
+                .and_then(|i| sasayaki::RE_CHARACTER.find_iter(sentence).nth(i))
+                .map(|m| sentence[..m.start()].encode_utf16().count() as i64);
+            cloze_parts(sentence, matched, offset)
+        }
+        None => cloze_parts(&context.sentence, matched, context.cloze_offset),
+    }
+}
+
 fn utf16_to_byte(s: &str, utf16_offset: usize) -> Option<usize> {
     let mut units = 0;
     for (byte_idx, ch) in s.char_indices() {
@@ -392,6 +413,7 @@ fn handlebar_to_value(
     config: &AnkiConfig,
     handlebar: &str,
     context: &MiningContext,
+    sasayaki_cue: Option<&str>,
     content: &HashMap<String, String>,
     single_glossaries: &HashMap<String, String>,
 ) -> String {
@@ -425,7 +447,15 @@ fn handlebar_to_value(
         {
             String::new()
         } else {
-            handlebar_to_value(app, config, fallback, context, content, single_glossaries)
+            handlebar_to_value(
+                app,
+                config,
+                fallback,
+                context,
+                sasayaki_cue,
+                content,
+                single_glossaries,
+            )
         }
     };
 
@@ -501,6 +531,13 @@ fn handlebar_to_value(
         "{cloze-prefix}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).0,
         "{cloze-body}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).1,
         "{cloze-suffix}" => cloze_parts(&context.sentence, &get("matched"), context.cloze_offset).2,
+        "{sasayaki-cue}" => {
+            let (p, b, s) = cue_cloze_parts(context, sasayaki_cue, &get("matched"));
+            format!("{p}<b>{b}</b>{s}")
+        }
+        "{sasayaki-cue-prefix}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).0,
+        "{sasayaki-cue-body}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).1,
+        "{sasayaki-cue-suffix}" => cue_cloze_parts(context, sasayaki_cue, &get("matched")).2,
         "{popup-selection-text}" => {
             let selection = get("popupSelectionText");
             if selection.is_empty() {
@@ -875,12 +912,18 @@ pub async fn anki_mine(
     ) else {
         return false;
     };
+    let sasayaki_cue = context
+        .sasayaki_cue_text
+        .as_deref()
+        .map(|text| library::strip(text).trim().to_owned())
+        .filter(|text| !text.is_empty());
 
     let single_glossaries = parse_single_glossaries(&content);
 
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut audio_fields: Vec<String> = Vec::new();
     let mut sasayaki_audio_fields: Vec<String> = Vec::new();
+    let mut sasayaki_cue_audio_fields: Vec<String> = Vec::new();
     let mut picture_fields: Vec<String> = Vec::new();
     for (field, mapping) in &format.field_mappings {
         if mapping == "{audio}" {
@@ -890,6 +933,11 @@ pub async fn anki_mine(
         }
         if mapping == "{sasayaki-audio}" {
             sasayaki_audio_fields.push(field.clone());
+            fields.insert(field.clone(), String::new());
+            continue;
+        }
+        if mapping == "{sasayaki-cue-audio}" {
+            sasayaki_cue_audio_fields.push(field.clone());
             fields.insert(field.clone(), String::new());
             continue;
         }
@@ -905,6 +953,7 @@ pub async fn anki_mine(
                     &config,
                     &caps[0],
                     &context,
+                    sasayaki_cue.as_deref(),
                     &content,
                     &single_glossaries,
                 )
@@ -946,30 +995,45 @@ pub async fn anki_mine(
         }
     }
 
-    if !sasayaki_audio_fields.is_empty()
+    if sasayaki_cue.is_none() {
+        sasayaki_audio_fields.append(&mut sasayaki_cue_audio_fields);
+    }
+    let want_sentence = !sasayaki_audio_fields.is_empty();
+    let want_cue = !sasayaki_cue_audio_fields.is_empty();
+    if (want_sentence || want_cue)
         && let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue)
     {
         let app_clone = app.clone();
         let book_id = book_id.clone();
         let cue_id = cue_id.clone();
         let sentence = context.sentence.clone();
-        let format = context.sasayaki_audio_format;
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
-            sasayaki::cue_sentence_audio(&app_clone, &book_id, &cue_id, &sentence, format)
+        let audio_format = context.sasayaki_audio_format;
+        let (sentence_audio, cue_audio) = tauri::async_runtime::spawn_blocking(move || {
+            sasayaki::cue_sentence_audio(
+                &app_clone,
+                &book_id,
+                &cue_id,
+                want_sentence.then_some(sentence.as_str()),
+                audio_format,
+                want_cue,
+            )
         })
         .await
         .ok()
-        .flatten();
-        if let Some(bytes) = bytes {
+        .flatten()
+        .unwrap_or_default();
+        for (audio_fields, bytes) in [
+            (sasayaki_audio_fields, sentence_audio),
+            (sasayaki_cue_audio_fields, cue_audio),
+        ] {
+            let Some(bytes) = bytes else { continue };
             let data = base64(&bytes);
-            let extension = match format {
+            let extension = match audio_format {
                 SasayakiAudioFormat::Mp3 => "mp3",
                 SasayakiAudioFormat::Opus => "ogg",
             };
             let filename = format!("hoshi_sasayaki_{}.{extension}", sha1_hex(&bytes));
-            audio_media.push(
-                json!({ "data": data, "filename": filename, "fields": sasayaki_audio_fields }),
-            );
+            audio_media.push(json!({ "data": data, "filename": filename, "fields": audio_fields }));
         }
     }
 
@@ -1067,6 +1131,7 @@ pub async fn anki_mine(
                 &config,
                 &caps[0],
                 &context,
+                sasayaki_cue.as_deref(),
                 &content,
                 &single_glossaries,
             )
