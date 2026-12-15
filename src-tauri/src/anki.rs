@@ -354,7 +354,6 @@ fn cue_cloze_parts(
 ) -> (String, String, String) {
     match cue_text {
         Some(sentence) => {
-            // Reader cue positions count matchable characters, cloze offsets count UTF-16 units.
             let offset = context
                 .sasayaki_cue_offset
                 .and_then(|i| sasayaki::RE_CHARACTER.find_iter(sentence).nth(i))
