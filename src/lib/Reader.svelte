@@ -499,6 +499,7 @@
     anchor: SelectionRect | null;
     anchorVertical: boolean;
     sasayakiCue: SasayakiMatch | null;
+    sasayakiCueOffset: number | null;
     sentence: string;
     clozeOffset: number | null;
   };
@@ -621,6 +622,7 @@
         anchor,
         anchorVertical,
         sasayakiCue: cue,
+        sasayakiCueOffset: cue && normalizedOffset !== null ? normalizedOffset - cue.start : null,
         sentence,
         clozeOffset: offset,
       },
@@ -665,6 +667,7 @@
         anchor: screenRect,
         anchorVertical: false,
         sasayakiCue: null,
+        sasayakiCueOffset: null,
         sentence: sentence ?? popups[index].sentence,
         clozeOffset: sentence !== null ? offset : popups[index].clozeOffset,
       },
@@ -695,6 +698,8 @@
         documentTitle: title,
         bookId: id,
         sasayakiCue: popup.sasayakiCue?.id ?? null,
+        sasayakiCueText: popup.sasayakiCue?.text ?? null,
+        sasayakiCueOffset: popup.sasayakiCueOffset,
         sasayakiAudioFormat: sasayakiConfig.sasayakiAudioFormat,
       },
       slotIndex: Number(content.slotIndex) || 0,

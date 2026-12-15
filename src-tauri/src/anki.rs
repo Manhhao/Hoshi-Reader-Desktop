@@ -280,6 +280,10 @@ pub struct MiningContext {
     #[serde(default)]
     pub sasayaki_cue: Option<String>,
     #[serde(default)]
+    pub sasayaki_cue_text: Option<String>,
+    #[serde(default)]
+    pub sasayaki_cue_offset: Option<usize>,
+    #[serde(default)]
     pub sasayaki_audio_format: SasayakiAudioFormat,
 }
 
@@ -343,24 +347,20 @@ fn cloze_parts(sentence: &str, matched: &str, offset: Option<i64>) -> (String, S
     }
 }
 
-fn sasayaki_cue_text(app: &AppHandle, context: &MiningContext) -> Option<String> {
-    let book_id = context.book_id.as_deref()?;
-    let cue_id = context.sasayaki_cue.as_deref()?;
-    let cue = sasayaki::load_match(app, book_id)?
-        .matches
-        .into_iter()
-        .find(|item| item.id.as_str() == cue_id)?;
-    let text = library::strip(&cue.text).trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
-
 fn cue_cloze_parts(
     context: &MiningContext,
     cue_text: Option<&str>,
     matched: &str,
 ) -> (String, String, String) {
     match cue_text {
-        Some(sentence) => cloze_parts(sentence, matched, None),
+        Some(sentence) => {
+            // Reader cue positions count matchable characters, cloze offsets count UTF-16 units.
+            let offset = context
+                .sasayaki_cue_offset
+                .and_then(|i| sasayaki::RE_CHARACTER.find_iter(sentence).nth(i))
+                .map(|m| sentence[..m.start()].encode_utf16().count() as i64);
+            cloze_parts(sentence, matched, offset)
+        }
         None => cloze_parts(&context.sentence, matched, context.cloze_offset),
     }
 }
@@ -900,7 +900,11 @@ pub async fn anki_mine(
     ) else {
         return false;
     };
-    let sasayaki_cue = sasayaki_cue_text(&app, &context);
+    let sasayaki_cue = context
+        .sasayaki_cue_text
+        .as_deref()
+        .map(|text| library::strip(text).trim().to_owned())
+        .filter(|text| !text.is_empty());
 
     let single_glossaries = parse_single_glossaries(&content);
 
@@ -979,36 +983,38 @@ pub async fn anki_mine(
         }
     }
 
-    for (audio_fields, cue_only) in [
-        (sasayaki_audio_fields, false),
-        (sasayaki_cue_audio_fields, true),
-    ] {
-        if audio_fields.is_empty() {
-            continue;
-        }
-        let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue) else {
-            continue;
-        };
+    if sasayaki_cue.is_none() {
+        sasayaki_audio_fields.append(&mut sasayaki_cue_audio_fields);
+    }
+    let want_sentence = !sasayaki_audio_fields.is_empty();
+    let want_cue = !sasayaki_cue_audio_fields.is_empty();
+    if (want_sentence || want_cue)
+        && let (Some(book_id), Some(cue_id)) = (&context.book_id, &context.sasayaki_cue)
+    {
         let app_clone = app.clone();
         let book_id = book_id.clone();
         let cue_id = cue_id.clone();
         let sentence = context.sentence.clone();
         let audio_format = context.sasayaki_audio_format;
-        let use_cue_only = cue_only && sasayaki_cue.is_some();
-        let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let (sentence_audio, cue_audio) = tauri::async_runtime::spawn_blocking(move || {
             sasayaki::cue_sentence_audio(
                 &app_clone,
                 &book_id,
                 &cue_id,
-                &sentence,
+                want_sentence.then_some(sentence.as_str()),
                 audio_format,
-                use_cue_only,
+                want_cue,
             )
         })
         .await
         .ok()
-        .flatten();
-        if let Some(bytes) = bytes {
+        .flatten()
+        .unwrap_or_default();
+        for (audio_fields, bytes) in [
+            (sasayaki_audio_fields, sentence_audio),
+            (sasayaki_cue_audio_fields, cue_audio),
+        ] {
+            let Some(bytes) = bytes else { continue };
             let data = base64(&bytes);
             let extension = match audio_format {
                 SasayakiAudioFormat::Mp3 => "mp3",

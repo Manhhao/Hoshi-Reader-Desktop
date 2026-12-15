@@ -614,23 +614,30 @@ pub fn cue_sentence_audio(
     app: &AppHandle,
     id: &str,
     cue_id: &str,
-    sentence: &str,
+    sentence: Option<&str>,
     format: SasayakiAudioFormat,
-    cue_only: bool,
-) -> Option<Vec<u8>> {
+    include_cue: bool,
+) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> {
     let data = load_match(app, id)?;
     let cue = data.matches.iter().find(|item| item.id == cue_id)?;
     let playback = load_playback(app, id)?;
-    let path = audio_path(app, id)?;
+    let path = PathBuf::from(playback.audio_path?);
+    if !path.is_file() {
+        return None;
+    }
 
-    let range = if cue_only {
-        (cue.start_time, cue.end_time)
-    } else {
-        expand_cue(&data, cue, sentence)
+    let clip = |(start, end): (f64, f64)| {
+        let start = (start + playback.delay).max(0.0);
+        let end = (end + playback.delay).max(start);
+        encode_clip(&path, start, end, format)
     };
-    let start = (range.0 + playback.delay).max(0.0);
-    let end = (range.1 + playback.delay).max(start);
-    encode_clip(&path, start, end, format)
+    let sentence_audio = sentence.and_then(|text| clip(expand_cue(&data, cue, text)));
+    let cue_audio = if include_cue {
+        clip((cue.start_time, cue.end_time))
+    } else {
+        None
+    };
+    Some((sentence_audio, cue_audio))
 }
 
 pub(crate) fn audio_cover(path: &Path) -> Option<(&'static str, Vec<u8>)> {
