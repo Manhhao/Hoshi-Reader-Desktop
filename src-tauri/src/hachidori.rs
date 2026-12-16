@@ -18,7 +18,7 @@ use tungstenite::{Message, WebSocket};
 use crate::Fallible;
 use crate::dict::{self, LookupState};
 
-const PORT: u16 = 8771;
+const DEFAULT_PORT: u16 = 8771;
 const ORIGIN: &str = "hoshi://hoshidicts";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,7 +140,14 @@ struct Link {
 
 impl Link {
     fn open(address: &str, app: AppHandle) -> Fallible<Arc<Self>> {
-        let address = format!("{}:{PORT}", address.trim());
+        let address = address.trim();
+        let address = if let Ok(ip) = address.parse::<std::net::Ipv6Addr>() {
+            format!("[{ip}]:{DEFAULT_PORT}")
+        } else if !address.contains(':') || address.ends_with(']') {
+            format!("{address}:{DEFAULT_PORT}")
+        } else {
+            address.to_owned()
+        };
         let socket_address = address.to_socket_addrs()?.next().ok_or("no address")?;
         let stream = TcpStream::connect_timeout(&socket_address, CONNECT_TIMEOUT)?;
         stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
